@@ -5,44 +5,127 @@
 
 **Open-source VAG ECU/TCU flash tool. No cloud. No subscriptions. No phone-home.**
 
-Works with your existing J2534 cable or the [FunkBridge ESP32 OBD dongle](https://github.com/dspl1236/esp32-isotp-ble-bridge-c7vag).
+Works with a J2534 PassThru cable (Tactrix OpenPort 2.0 or any other cable that
+ships a PassThru DLL) or, for CAN ECUs, the
+[FunkBridge ESP32 OBD dongle](https://github.com/dspl1236/esp32-isotp-ble-bridge-c7vag).
+VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 ## Supported platforms
 
-| ECU | Engine | Status |
-|-----|--------|--------|
-| ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | ✓ Milestone 1 |
-| ME17.5.2 | EA888 Gen2 / 07K | ✓ Milestone 1 |
-| EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | Milestone 2 |
-| MED9.1 | Cayenne / Golf V VR6 4.2 | Milestone 2 |
-| ME7.x | C167CR era | Milestone 2 |
+| ECU | Engine | Bus | Status |
+|-----|--------|-----|--------|
+| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000, J2534 only | **New** — bench-test it first, see [ME7 notes](#me7-notes) |
+| ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP | Milestone 1 |
+| ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | Milestone 1 |
+| EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | CAN / ISO-TP | planned |
+| MED9.1 | Cayenne / Golf V VR6 4.2 | CAN / ISO-TP | planned (issue #4) |
 
 ## Quick start
 
-```bash
-pip install vagflasher
+VAGFlasher is not on PyPI yet. Install from a clone:
 
-# Flash via FunkBridge (ESP32 WiFi dongle)
-vagflasher flash --ecu me17 --interface funkbridge tuned.bin
-
-# Flash via J2534 cable (auto-detects installed DLL on Windows)
-vagflasher flash --ecu me17 --interface j2534 tuned.bin
-
-# Read ECU to .bin
-vagflasher read --ecu me17 --interface funkbridge --output stock.bin
-
-# List installed J2534 devices
-vagflasher devices --interface j2534
+```powershell
+git clone https://github.com/dspl1236/VAGFlasher.git
+cd VAGFlasher
+python -m venv .venv
+.venv\Scripts\activate
+pip install -e .
+vagflasher --help
 ```
+
+Or download `VAGFlasher.exe` from the latest CI run / release and run it from a
+terminal; the commands below are the same with `VAGFlasher.exe` in place of
+`vagflasher`.
+
+**J2534 needs a 32-bit Python.** Almost every PassThru DLL (Tactrix
+`op20pt32.dll` included) is 32-bit, and a 64-bit Python cannot load a 32-bit
+DLL. Install the "Windows installer (32-bit)" from python.org, create the venv
+with it (`py -3-32 -m venv .venv`), and VAGFlasher will find the DLL. With a
+64-bit Python `vagflasher devices --interface j2534` lists the installed
+cables and marks the ones that need 32-bit Python; a flash attempt stops with a
+clear error instead of a ctypes crash. The CI-built `VAGFlasher.exe` is 32-bit
+for this reason. FunkBridge (WebSocket) works from any Python.
+
+```powershell
+# 1. What J2534 cables are installed, and is this Python 32-bit?
+vagflasher devices --interface j2534
+
+# 2. ME7: connect read-only and print the ECU's part number / software / flash status
+vagflasher identify --ecu me7 --interface j2534
+
+# 3. ME7: validate a file and show the sector plan without connecting
+vagflasher flash --ecu me7 --interface j2534 --dry-run tuned.bin
+
+# 4. ME7: read the whole 1 MB flash to a file
+vagflasher read --ecu me7 --interface j2534 --output stock.bin
+
+# 5. ME7: flash (ECU must report the same part number as the file, or pass --force)
+vagflasher flash --ecu me7 --interface j2534 tuned.bin
+vagflasher flash --ecu me711 --interface j2534 tuned.bin   # ME7.1.1 variant
+
+# ME17 via FunkBridge or J2534 (CAN)
+vagflasher flash --ecu me17 --interface funkbridge tuned.bin
+vagflasher read  --ecu me17 --interface j2534 --output stock.bin
+```
+
+[MESevenTool](https://github.com/dspl1236/MeSevenTool)'s **Save and Flash**
+button runs step 5 for you with `--ecu me7` or `--ecu me711` taken from the
+loaded ROM; it only hands over a full 1 MB image with valid checksums.
+
+## ME7 notes
+
+Read this before the first flash.
+
+**Hardware.** K-line (OBD pin 7) through a J2534 cable; the Tactrix OpenPort 2.0
+is the tested class of device. FunkBridge is CAN only and is refused for ME7.
+Bench ECU first: power pins 3/21/62 (and pin 121 on ME7.5 121-pin ECUs) from
+switched +12 V, K-line to pin 43 (ME7.5) / per the pinout of your ECU, ground.
+Never a car first.
+
+**Order of operations for a first bench run:** `identify` → `flash --dry-run`
+→ `read` (keep this file) → `flash` of the file you just read back → power
+cycle → `identify` again. Then a modified file.
+
+**What the tool does** (ported from the open-source NefMoto ME7 flasher):
+fast init on the physical targets 0x10, 0x01, 0x11 (or `--init slow` for
+5-baud init at 0x11); ReadEcuIdentification 0x87/0x88/0x89/0x94/0x9B/0x9C;
+SecurityAccess 0x27 in the standard session; StartDiagnosticSession 0x85
+(programming) at 10400 baud; SecurityAccess again in the programming kernel;
+per sector EraseFlash (0x31 0xC4) → RequestDownload (0x34) → TransferData
+(0x36, no block counter) → RequestTransferExit (0x37) → range checksum
+(0x31 0xC5); ECUReset 0x11 0x01. The file is mapped at 0x800000; the default
+sector table is the 29F800BB (bottom boot: 16/8/8/32 KB then 15 × 64 KB).
+Use `--layout 29F800BT` for a top-boot chip and `--layout 29F800` for a
+uniform one; a wrong layout fails at the erase of the small sectors and the
+tool says so before anything else is touched.
+
+**Safety gates.** The file must be exactly 1 MB (512 KB files are calibration
+extracts and are refused, even in `--dry-run`). The ECU's part number (ident
+0x87) must match a part number found in the file; `--force` overrides that
+check and nothing else. If the ECU still runs its RAM programming kernel from
+an earlier attempt (ident text "THIS-IS-THE-RAM-PROGRAM"), power-cycle before
+flashing. If the security key is refused the tool stops before any erase.
+StartDiagnosticSession 0x85 refused with NRC 0x22 means the engine is turning:
+engine off, ignition on.
+
+**Status of each part:**
+
+| Part | Status |
+|------|--------|
+| KWP2000 service layouts, NRCs, VAG erase/checksum routines | Sourced: ISO 14230-3 and NefMoto `KWP2000Constants.cs` / `KWP2000Message.cs` |
+| ME7 security-access key | Sourced: NefMoto `GenerateVAGExternalRAMSendKey` (table index 0x3F, 5 loops), not yet confirmed on this project's bench ECU |
+| Sector tables | Sourced: NefMoto `MemoryLayouts/29F800*.xml` |
+| J2534 constants and structs | Sourced: Qt `j2534passthru.h`, quantexlab J2534 reference |
+| J2534 ISO14230 checksum done by the DLL | PROVISIONAL (J2534-1 rule, unverified with a capture; `kline_dll_checksum=False` switches to software) |
+| ME7.1.1 link drop after 0x85 and re-init | PROVISIONAL (user bench note; NefMoto has no such step); applied only if the link actually drops |
+| Faster programming baud | Not implemented; the session stays at 10400 (about 20 minutes for 1 MB) |
 
 ## Hardware
 
-VAGFlasher works with any J2534 PassThru device. For the best experience:
-
-- **[FunkBridge OBD dongle](https://github.com/dspl1236/esp32-isotp-ble-bridge-c7vag)** — ESP32-based wireless OBD bridge.
+- **Any J2534 PassThru device** (Tactrix OpenPort 2.0, other cables that ship a PassThru DLL) — use `--interface j2534`. VCDS/HEX interfaces are not J2534 devices and cannot be used.
+- **[FunkBridge OBD dongle](https://github.com/dspl1236/esp32-isotp-ble-bridge-c7vag)** — ESP32-based wireless OBD bridge for CAN ECUs (ME17 and friends; not ME7).
   Flash the firmware with [FunkFlash-ESP](https://github.com/dspl1236/FunkFlash-ESP).
   Works wirelessly from phone or laptop, no drivers required.
-- **Any J2534 PassThru device** (Tactrix OpenPort 2.0, other cables that ship a PassThru DLL) — use `--interface j2534`. VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 ## Part of the VAG open-source toolchain
 
@@ -50,7 +133,7 @@ VAGFlasher works with any J2534 PassThru device. For the best experience:
 TriCoreTool / MED9Tool / MESevenTool   ←  ROM editors, produce .bin
              ↓ verified .bin
           VAGFlasher                   ←  this tool, puts it in the car
-             ↓ CAN bus
+             ↓ CAN bus / K-line
     FunkBridge / J2534 cable           ←  hardware layer
 ```
 
@@ -59,14 +142,27 @@ TriCoreTool / MED9Tool / MESevenTool   ←  ROM editors, produce .bin
 ```
 vagflasher/
 ├── protocols/
-│   ├── uds.py      UDS (ISO 14229) request/response primitives
-│   └── sa2.py      SA2 seed/key algorithms (BiWbBuD101, CodeRobert, MED9, ME7)
+│   ├── uds.py       UDS (ISO 14229) request/response primitives (CAN ECUs)
+│   ├── kwp2000.py   KWP2000 (ISO 14230) framing, services, VAG routines (ME7)
+│   └── sa2.py       seed/key algorithms (BiWbBuD101, CodeRobert, MED9, ME7)
 ├── interfaces/
-│   ├── funkbridge.py   ESP32 WebSocket interface
-│   └── j2534.py        J2534 PassThru DLL interface
+│   ├── funkbridge.py   ESP32 WebSocket interface (CAN / ISO-TP)
+│   └── j2534.py        J2534 PassThru DLL: ISO15765 (CAN) and ISO14230 (K-line)
 └── platforms/
-    └── me17.py         ME17.5 / EDC17 flash sequence
+    ├── me17.py         ME17.5 / EDC17 flash sequence
+    └── me7.py          ME7.x flash sequence
 ```
+
+## Development
+
+```powershell
+pip install -e ".[dev]"
+ruff check vagflasher/ tests/
+pytest
+```
+
+The tests run without hardware: a scripted fake K-line ECU plays back
+positive, negative, pending and link-drop replies.
 
 ## License
 

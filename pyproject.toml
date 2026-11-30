@@ -7,7 +7,7 @@ name = "vagflasher"
 version = "0.1.0"
 description = "Open-source VAG ECU/TCU flash tool — ME17 / MED9 / ME7 / EDC17. No cloud. No subscriptions."
 readme = "README.md"
-license = {text = "GPL-3.0"}
+license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.9",
@@ -38,3 +38,4 @@ ignore = ["E501", "E741", "UP015"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
