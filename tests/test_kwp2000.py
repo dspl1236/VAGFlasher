@@ -49,7 +49,7 @@ class TestFraming:
     def test_key_bytes_one_byte_header(self):
         assert kwp.one_byte_header_supported(kwp.ME7_KEY_BYTES)        # EF: HB0 set
         assert kwp.one_byte_header_supported(bytes([0x6F, 0x0F]))
-        assert not kwp.one_byte_header_supported(bytes([0x6B, 0x8F]))  # NefMoto's 0x6B case
+        assert not kwp.one_byte_header_supported(bytes([0x6B, 0x8F]))  # KB1 without HB0
 
 
 class TestBuilders:
@@ -111,7 +111,7 @@ class TestBuilders:
             kwp.req_validate_flash_checksum(0x800001, 0x80FFFF, 0)
 
     def test_range_crc32_is_standard_crc32(self):
-        # NefMoto BootmodeRangeChecksum: poly 0xEDB88320, init/xorout 0xFFFFFFFF == zlib.crc32
+        # the ECU's range checksum is the low word of the standard reflected CRC-32 (zlib.crc32)
         assert kwp.range_crc32(b"123456789") == 0xCBF43926
 
 

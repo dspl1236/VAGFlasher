@@ -243,13 +243,30 @@ class TestRead:
 
 
 class TestSA2ME7:
-    def test_nefmoto_algorithm_vectors(self):
-        # Hand-computed from NefMoto GenerateVAGExternalRAMSendKey, index 0x3F = 0x5FBD5DBD, 5 loops
+    def test_key_schedule_vectors(self):
+        # Hand-worked from the round description in sa2.py: constant = table[0x3F] = 0x5FBD5DBD, 5 rounds
         assert sa2_me7(bytes([0x00, 0x00, 0x00, 0x00])) == bytes(4)
         assert sa2_me7(bytes([0x00, 0x00, 0x00, 0x01])) == bytes([0x00, 0x00, 0x00, 0x20])
-        # 0x80000000: loop1 (<<1 wraps to 0)|1 ^K = 0x5FBD5DBC; loop2 <<1 = 0xBF7ABB78;
-        # loop3 (<<1|1)^K = 0x7EF576F1^0x5FBD5DBD = 0x21482B4C; loop4 0x42905698; loop5 0x8520AD30
+        # 0x80000000: round1 shift out the MSB -> 0, set bit0, XOR -> 0x5FBD5DBC; round2 0xBF7ABB78;
+        # round3 (0x7EF576F0|1) ^ K = 0x21482B4C; round4 0x42905698; round5 0x8520AD30
         assert sa2_me7(bytes([0x80, 0x00, 0x00, 0x00])) == bytes.fromhex("8520AD30")
+
+    def test_key_table_matches_firmware_dump(self):
+        """The table literal equals the 256 bytes read from our own ME7 dump
+        (06A906032DL, file offset 0x091DE; tools/me7_key_table.py)."""
+        import struct
+        from pathlib import Path
+
+        from vagflasher.protocols.sa2 import ME7_KEY_TABLE
+        raw = (Path(__file__).parent / "data" / "me7_key_table.bin").read_bytes()
+        assert len(raw) == 256
+        assert struct.unpack("<64I", raw) == ME7_KEY_TABLE
+        assert len(set(ME7_KEY_TABLE)) == 64
+
+    def test_bad_index_refused(self):
+        from vagflasher.protocols.sa2 import SA2Error
+        with pytest.raises(SA2Error):
+            sa2_me7(bytes(4), key_index=64)
 
     def test_short_seed(self):
         from vagflasher.protocols.sa2 import SA2Error

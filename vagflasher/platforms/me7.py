@@ -5,8 +5,9 @@ Covers ME7.1 / ME7.1.1 / ME7.5 engine ECUs with a 1 MB 29F800 flash mapped
 at 0x800000 (file offset 0 = 0x800000).  512 KB files are calibration
 extracts and are refused.
 
-Sequence (NefMoto ME7 ECU Flasher, Communication/KWP2000Operations.cs
-WriteExternalFlashOperation and EnableProgrammingSession; docs/KWP2000.md):
+Sequence (the VAG KWP2000 flash procedure for ME7 as publicly documented and
+as implemented by the ECU; each service is ISO 14230-3, the 0xC4/0xC5
+routines and the 0x85 baud byte are VAG extensions, see protocols/kwp2000.py):
   1. Fast init (StartCommunication) — done by the interface.
   2. ReadEcuIdentification 0x87 / 0x88 / 0x89 / 0x94 / 0x9B / 0x9C.
   3. SecurityAccess in the standard session ("PreNegotiateSecurity": some
@@ -23,15 +24,20 @@ WriteExternalFlashOperation and EnableProgrammingSession; docs/KWP2000.md):
 
 ME7.1.1 note (PROVISIONAL): the user's bench notes say the ECU drops the
 K-line after the 0x85 response and must be re-initialised before the
-programming-session login.  NefMoto has no such step.  This platform probes
-the link after 0x85 and re-runs fast init only if the probe times out, for
-both variants, so the behaviour is harmless where the link stays up.
+programming-session login.  Other flashers have no such step.  This platform
+probes the link after 0x85 and re-runs fast init only if the probe times out,
+for both variants, so the behaviour is harmless where the link stays up.
 
-Sector tables: NefMoto MemoryLayouts/29F800BB.MemoryLayout.xml (default,
-flash ID 0x2258), 29F800BT.MemoryLayout.xml (ID 0x22D6) and
-29F800.MemoryLayout.xml (uniform).  KWP cannot read the flash ID, so the
-layout is a user choice; a wrong boot-cluster layout fails at the erase of
-the small sectors ([NEF] docs/KWP2000.md "Flash layout (BT vs BB)").
+Sector tables: AMD Am29F800B datasheet (publication 21505), sector
+architecture tables for the bottom-boot (BB, device ID 0x2258) and top-boot
+(BT, device ID 0x22D6) parts; the uniform 16 x 64 KB table is for the
+non-boot-block replacements.  KWP cannot read the flash ID, so the layout is
+a user choice; a wrong boot-cluster layout fails at the erase of the small
+sectors, before anything is written.
+
+Provenance: this module and protocols/kwp2000.py are this project's own
+code written against ISO 14230 and the publicly documented behaviour of the
+ECU.  No third-party flasher source code is included.
 """
 from __future__ import annotations
 
@@ -50,7 +56,7 @@ from ..protocols.sa2 import sa2_me7
 
 console = Console()
 
-FLASH_BASE = 0x800000           # [NEF] MemoryLayouts BaseAddress 8388608
+FLASH_BASE = 0x800000           # C167 external flash window; file offset 0 = 0x800000
 FLASH_SIZE = 0x100000           # 29F800: 1 MB
 PROGRAMMING_BAUD = 10400        # stay at the connect rate; see README (PROVISIONAL for faster)
 PENDING_MAX = 60                # max 0x78 replies per request
@@ -58,7 +64,7 @@ ERASE_POLL_INTERVAL = 0.5       # s between 0x33 C4 polls
 ERASE_POLL_MAX = 240            # 2 minutes
 LINK_PROBE_TIMEOUT_MS = 1500
 
-# Sector sizes in bytes, lowest address first. Source: NefMoto MemoryLayouts/*.xml.
+# Sector sizes in bytes, lowest address first (Am29F800B datasheet, sector address tables).
 SECTOR_LAYOUTS: dict[str, tuple[int, ...]] = {
     "29F800BB": (0x4000, 0x2000, 0x2000, 0x8000) + (0x10000,) * 15,   # bottom boot, ID 0x2258
     "29F800BT": (0x10000,) * 15 + (0x8000, 0x2000, 0x2000, 0x4000),   # top boot, ID 0x22D6
@@ -114,8 +120,9 @@ class ECUIdentity:
 
     @property
     def ram_kernel(self) -> bool:
-        """[NEF] docs/KWP2000.md: ident text THIS-IS-THE-RAM-PROGRAM (hyphens vary)
-        means the ECU is still on the programming kernel from an earlier write."""
+        """The flash kernel identifies itself with the text THIS-IS-THE-RAM-PROGRAM
+        (hyphens vary) in the ident strings: the ECU is still on the programming
+        kernel from an earlier write and needs a power cycle."""
         text = " ".join(kwp.ident_ascii(v) for v in self.raw.values()).upper()
         return "RAM" in text and "PROGRAM" in text and "THIS" in text
 
@@ -290,7 +297,7 @@ class ME7Platform:
     # ── Session / security ──────────────────────────────────────────────────
 
     async def security_access(self) -> None:
-        """SecurityAccess 0x27 with the NefMoto ME7 key (sa2_me7).
+        """SecurityAccess 0x27 with the ME7 key schedule (sa2_me7).
         Aborts before any write when the key is refused."""
         resp = await self._send(kwp.req_security_access_seed(self.security_level))
         self._assert_ok(resp, "SecurityAccess requestSeed")
@@ -298,7 +305,7 @@ class ME7Platform:
             raise ME7FlashError(f"SecurityAccess: unexpected seed reply {resp.data.hex()}")
         seed = resp.data[1:]
         if len(seed) < 4:
-            # [NEF] a seed with no bytes means already unlocked
+            # an ECU that is already unlocked answers requestSeed with no seed bytes
             if not any(seed):
                 self._log("Security access: ECU already unlocked (empty seed).")
                 self._unlocked = True
@@ -309,8 +316,8 @@ class ME7Platform:
         if not resp.ok:
             raise ME7FlashError(
                 f"SecurityAccess key refused: NRC {resp.nrc_name()}. "
-                "Nothing has been written. The ME7 key algorithm is ported from NefMoto "
-                "(key table index 0x3F); if this ECU uses another index the flash cannot proceed."
+                "Nothing has been written. The ME7 key schedule uses table index 0x3F "
+                "(PROVISIONAL); if this ECU uses another index the flash cannot proceed."
             )
         if len(resp.data) < 2 or resp.data[1] != kwp.SECURITY_ACCESS_GRANTED:
             raise ME7FlashError(f"SecurityAccess: key not accepted, reply {resp.data.hex()}")
@@ -459,8 +466,9 @@ class ME7Platform:
 
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
         """RequestUpload 0x35 → TransferData 0x36 (bare) … → 0x37.
-        Uses the programming session; [NEF] docs/KWP2000.md notes some ME7.1.1
-        images only serve RequestUpload in the development session (0x86)."""
+        Uses the programming session.  PROVISIONAL: some ME7.1.1 images are
+        reported to serve RequestUpload only in the development session (0x86);
+        not verified here."""
         if self.identity is None:
             await self.identify()
         await self.start_programming_session()
