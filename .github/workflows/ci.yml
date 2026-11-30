@@ -36,9 +36,12 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      # 32-bit Python: J2534 PassThru DLLs (Tactrix op20pt32.dll etc.) are 32-bit
+      # and can only be loaded by a 32-bit process.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          architecture: x86
       - run: |
           pip install -e ".[dev]"
           pip install pyinstaller build
