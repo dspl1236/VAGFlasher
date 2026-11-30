@@ -1,14 +1,21 @@
 """
 SA2 (Security Access level 2) seed/key algorithms for VAG ECU families.
 
-Sources:
-  - BiWbBuD101: TriCoreTool corpus RE (ME17.5 CB.02.03.00 / EA888)
-  - CodeRobert:  TriCoreTool corpus RE (ME17.5 EA113 2006-2007)
-  - MED91_XOR:   MED9Tool corpus RE (MPC5xx Cayenne / Golf V)
-  - ME7:         NefMoto ME7 ECU Flasher, SecurityAccessAction (KWP2000Actions.cs)
+Status per algorithm (2026-11-30):
+  - ME7:         SOURCED — NefMoto ME7 ECU Flasher, SecurityAccessAction
+                 (Communication/KWP2000Actions.cs). Bench confirmation pending.
+  - BiWbBuD101:  PROVISIONAL — no source. "BiWbBuD101" is the RLE text-mask
+                 of the Bosch BCB Type1 container ([FORMAT] "BCB Type1 (C)
+                 R. Bosch GmbH 2000"), not a seed/key algorithm (LamboTool RE
+                 of MED17/EDC17 .frf/.odx containers). The real VAG UDS
+                 SecurityAccess is an SA2 bytecode program carried in the
+                 container's SECURITY section; see ``sa2_vm.py``. The rounds
+                 below are a placeholder and will not unlock a real ECU.
+  - CodeRobert:  PROVISIONAL — same situation, placeholder constant.
+  - MED91:       claimed from MED9Tool corpus RE; not re-verified here.
 
 All algorithms take a seed (bytes) and return a key (bytes).
-The caller handles the UDS SecurityAccess framing.
+The caller handles the UDS/KWP SecurityAccess framing.
 """
 from __future__ import annotations
 
@@ -26,8 +33,12 @@ def _biw_ror32(val: int, n: int) -> int:
 
 def sa2_biwb_ud101(seed: bytes) -> bytes:
     """
-    BiWbBuD101 SA2 algorithm.
-    Confirmed against TriCoreTool 34-variant 06J/07K corpus.
+    PROVISIONAL placeholder for the ME17.5 "BiWbBuD101" container class.
+
+    Not a sourced algorithm: BiWbBuD101 is the BCB Type1 RLE text-mask, and
+    the ECU's seed/key is an SA2 bytecode program from the .frf SECURITY
+    section (see ``sa2_vm.run_sa2``).  Kept so the ME17 code path runs; the
+    platform warns before sending this key.
     """
     if len(seed) < 4:
         raise SA2Error(f"BiWbBuD101: seed must be 4 bytes, got {len(seed)}")
@@ -46,8 +57,9 @@ def sa2_biwb_ud101(seed: bytes) -> bytes:
 
 def sa2_code_robert(seed: bytes) -> bytes:
     """
-    CodeRobert SA2 algorithm.
-    BCB key used by 8J/8P EA113 variants confirmed in TriCoreTool analysis.
+    PROVISIONAL placeholder for the ME17.5 EA113 "CodeRobert" container class.
+    Same caveat as ``sa2_biwb_ud101``: unsourced constant, will not unlock a
+    real ECU; the real key is an SA2 bytecode program (``sa2_vm.run_sa2``).
     """
     if len(seed) < 4:
         raise SA2Error(f"CodeRobert: seed must be 4 bytes, got {len(seed)}")
@@ -136,6 +148,14 @@ def sa2_me7(seed: bytes, key_index: int = ME7_KEY_INDEX, loops: int = ME7_NUM_LO
             key = key << 1
         key &= 0xFFFFFFFF
     return key.to_bytes(4, "big")
+
+
+PROVISIONAL_SA2: frozenset[str] = frozenset({"BiWbBuD101", "CodeRobert"})
+"""Algorithm names whose implementation is an unsourced placeholder."""
+
+
+def is_provisional(bcb_key: str) -> bool:
+    return bcb_key in PROVISIONAL_SA2
 
 
 # ── Dispatcher ────────────────────────────────────────────────────────────────

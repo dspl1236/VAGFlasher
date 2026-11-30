@@ -32,11 +32,12 @@ class Service(IntEnum):
     TESTER_PRESENT        = 0x3E
     READ_DATA_BY_ID       = 0x22
     WRITE_DATA_BY_ID      = 0x2E
+    ROUTINE_CONTROL       = 0x31
     REQUEST_DOWNLOAD      = 0x34
     REQUEST_UPLOAD        = 0x35
     TRANSFER_DATA         = 0x36
     TRANSFER_EXIT         = 0x37
-    ERASE_MEMORY          = 0xFF  # Bosch-specific (not in ISO standard)
+    ERASE_MEMORY          = 0xFF  # PROVISIONAL: unsourced; VAG UDS erase is normally RoutineControl
 
 
 class Session(IntEnum):
@@ -148,3 +149,44 @@ def req_transfer_data(block_seq: int, chunk: bytes) -> bytes:
 
 def req_transfer_exit() -> bytes:
     return bytes([Service.TRANSFER_EXIT])
+
+
+# ── RoutineControl (ISO 14229-1 §9.9) ────────────────────────────────────────
+
+ROUTINE_START = 0x01
+ROUTINE_STOP = 0x02
+ROUTINE_RESULTS = 0x03
+ROUTINE_CHECK_MEMORY = 0x0202
+"""VAG/Bosch TriCore CheckMemory routine id (31 01 02 02). Source: LamboTool
+RE of MED17.1.1 4G0906014 firmware (handler at 0x80008F02): the tester
+supplies the region and the expected checksum; the ECU CRC-32s the region
+and compares the LOW 16 bits only."""
+
+
+def req_routine_control(routine_id: int, sub_function: int = ROUTINE_START,
+                        params: bytes = b"") -> bytes:
+    """RoutineControl 0x31: ``31 <sub> <routineId:2> <params...>``."""
+    return bytes([Service.ROUTINE_CONTROL, sub_function & 0xFF])         + (routine_id & 0xFFFF).to_bytes(2, "big") + bytes(params)
+
+
+def check_memory_crc16(data: bytes) -> int:
+    """The value the TriCore CheckMemory compares: zlib.crc32(block) & 0xFFFF
+    (standard reflected CRC-32, poly 0x04C11DB7, init/xorout 0xFFFFFFFF).
+    Source: LamboTool RE; vector 4G0906014 DB_01 crc32 6DE040EB -> 40EB."""
+    import zlib
+    return zlib.crc32(data) & 0xFFFF
+
+
+def req_check_memory(address: int, size: int, crc16: int,
+                     addr_len: int = 4, size_len: int = 4) -> bytes:
+    """CheckMemory ``31 01 02 02 <address> <size> <crc16>``.
+
+    The routine id and the "region + expected checksum, ECU compares low 16
+    bits" semantics are sourced (see ROUTINE_CHECK_MEMORY).  The parameter
+    byte layout after ``02 02`` (4-byte address, 4-byte size, 2-byte CRC) is
+    PROVISIONAL: it is the common VAG TriCore layout but was not read from a
+    capture.  Confirm against an ODIS/VCDS flash log before relying on it.
+    """
+    params = (address.to_bytes(addr_len, "big") + size.to_bytes(size_len, "big")
+              + (crc16 & 0xFFFF).to_bytes(2, "big"))
+    return req_routine_control(ROUTINE_CHECK_MEMORY, ROUTINE_START, params)
