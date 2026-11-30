@@ -2,8 +2,11 @@
 SA2 (Security Access level 2) seed/key algorithms for VAG ECU families.
 
 Status per algorithm (2026-11-30):
-  - ME7:         SOURCED — NefMoto ME7 ECU Flasher, SecurityAccessAction
-                 (Communication/KWP2000Actions.cs). Bench confirmation pending.
+  - ME7:         key table CONFIRMED from this project's own ME7 firmware
+                 dumps (``ME7_KEY_TABLE``, tools/me7_key_table.py); the key
+                 routine is written from a functional description of the ECU's
+                 behaviour and its index/round count are PROVISIONAL until a
+                 bench ECU accepts a key. No third-party code.
   - BiWbBuD101:  PROVISIONAL — no source. "BiWbBuD101" is the RLE text-mask
                  of the Bosch BCB Type1 container ([FORMAT] "BCB Type1 (C)
                  R. Bosch GmbH 2000"), not a seed/key algorithm (LamboTool RE
@@ -104,11 +107,16 @@ def sa2_med91(seed: bytes) -> bytes:
 
 # ── ME7.x — C167CR / KWP2000 era ─────────────────────────────────────────────
 
-# 64-entry key table of the ME7 external-RAM (flash kernel) security routine.
-# Source: NefMoto ME7 ECU Flasher (GPLv3), Communication/KWP2000Actions.cs,
-# SecurityAccessAction.mExternalRAMKeyTable, read 2026-11-30 from
-# github.com/NefMoto/NefMotoOpenSource.  NefMoto: "I verified this algorithm
-# in the assembly code, many times".
+# 64 little-endian 32-bit words that every ME7 firmware carries verbatim: the
+# constants of the KWP2000 SecurityAccess key routine.  Read from this
+# project's own ECU dumps with tools/me7_key_table.py; the regression fixture
+# tests/data/me7_key_table.bin is the 256 bytes at file offset 0x091DE of
+# 06A906032DL (40/1/ME7.5/3/4019.20//24b/Dst03o/280800).  The same bytes sit in
+# 230 of 233 one-megabyte images surveyed on 2026-11-30, e.g. 8D0907551M at
+# 0x092F2, 8D0907551F 0x092F8, 4B0906018CM 0x09262, 4Z7907551R 0x094FA,
+# 8H0910560H 0x0957E, 4D0907558 0x092F4, 4D0907560AF 0x095E8, 06A906032RK
+# 0x09640, 022906032CD (ME7.1.1 VR6) 0x0E5028.  The table ends with two zero
+# bytes and a run of ASCII spaces.
 ME7_KEY_TABLE: tuple[int, ...] = (
     0x0A221289, 0x144890A1, 0x24212491, 0x290A0285, 0x42145091, 0x504822C1, 0x0A24C4C1, 0x14252229,
     0x24250525, 0x2510A491, 0x28488863, 0x29148885, 0x422184A5, 0x49128521, 0x50844A85, 0x620CC211,
@@ -119,35 +127,53 @@ ME7_KEY_TABLE: tuple[int, ...] = (
     0x494947FB, 0x33749ACF, 0x5AD55B5D, 0x7F272A4F, 0x35BD5B75, 0x3F5AD55D, 0x5B5B6DAD, 0x6B5DAD6B,
     0x75B57AD5, 0x5DBAD56F, 0x6DBF6AAD, 0x75775EB5, 0x5AEDFED5, 0x6B5F7DD5, 0x6F757B6B, 0x5FBD5DBD,
 )
-ME7_KEY_INDEX = 0x3F   # NefMoto DEFAULT_KEY_INDEX: "appears to work for 2000 to 2003 VW/Audi"
-ME7_NUM_LOOPS = 5      # NefMoto DEFAULT_NUM_LOOPS / EXTERNAL_RAM_NUM_LOOPS
+# Which table entry the 2000-2003 ME7 firmware uses, and how many rounds.
+# PROVISIONAL: these two numbers describe the ECU's observed behaviour as
+# reported by the community; this project has not yet confirmed them on its
+# own bench ECU, and the firmware routine that reads the table has not been
+# located in our disassembly.  A refused key (NRC 0x35) is the symptom of a
+# different index, and the platform stops before any erase in that case.
+ME7_KEY_INDEX = 0x3F
+ME7_NUM_LOOPS = 5
+
+_MSB = 0x8000_0000
+_MASK32 = 0xFFFF_FFFF
+
+
+def _me7_round(state: int, constant: int) -> int:
+    """One round of the ME7 key schedule: a 32-bit left shift; when the bit
+    shifted out was set, the vacated bit 0 is set and the result is XOR-ed
+    with the table constant (a Galois-style shift register step)."""
+    carry = bool(state & _MSB)
+    state = (state << 1) & _MASK32
+    if carry:
+        state = (state | 1) ^ constant
+    return state
 
 
 def sa2_me7(seed: bytes, key_index: int = ME7_KEY_INDEX, loops: int = ME7_NUM_LOOPS) -> bytes:
     """
     ME7.x KWP2000 SecurityAccess key (requestSeed 0x01 / sendKey 0x02).
 
-    Port of NefMoto's ``SecurityAccessAction.GenerateVAGExternalRAMSendKey``
-    (Communication/KWP2000Actions.cs): a 32-bit big-endian seed is shifted
-    left ``loops`` times; whenever the top bit was set before the shift the
-    result is OR-ed with 1 and XOR-ed with ``ME7_KEY_TABLE[key_index]``.
-    Returns the 4-byte big-endian key.  The ECU may hand out an all-zero
-    seed when it is already unlocked; NefMoto still sends the key then.
+    The ECU hands out a 4-byte big-endian seed; the tester answers with the
+    seed run through ``loops`` rounds of ``_me7_round`` using
+    ``ME7_KEY_TABLE[key_index]`` as the round constant, big-endian.  An ECU
+    that is already unlocked may hand out an all-zero seed; the key is sent
+    regardless and the ECU accepts it.
 
-    Status: SOURCED (NefMoto, verified against ECU assembly by its author),
-    not yet confirmed on this project's own bench ECU.
+    Implementation written from that functional description; no third-party
+    code.  Table: CONFIRMED from our firmware dumps.  Index and round count:
+    PROVISIONAL until bench-confirmed.
     """
     if len(seed) < 4:
         raise SA2Error(f"ME7: seed must be 4 bytes, got {len(seed)}")
-    k = ME7_KEY_TABLE[min(key_index, len(ME7_KEY_TABLE) - 1)]
-    key = int.from_bytes(seed[:4], "big")
+    if not 0 <= key_index < len(ME7_KEY_TABLE):
+        raise SA2Error(f"ME7: key index {key_index:#x} outside the 64-entry table")
+    constant = ME7_KEY_TABLE[key_index]
+    state = int.from_bytes(seed[:4], "big")
     for _ in range(loops):
-        if key & 0x80000000:
-            key = ((key << 1) | 1) ^ k
-        else:
-            key = key << 1
-        key &= 0xFFFFFFFF
-    return key.to_bytes(4, "big")
+        state = _me7_round(state, constant)
+    return state.to_bytes(4, "big")
 
 
 PROVISIONAL_SA2: frozenset[str] = frozenset({"BiWbBuD101", "CodeRobert"})

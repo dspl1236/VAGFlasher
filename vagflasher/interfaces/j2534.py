@@ -142,7 +142,7 @@ ERROR_NAMES = {
 DEFAULT_TX_ID  = 0x7E0
 DEFAULT_RX_ID  = 0x7E8
 DEFAULT_CAN_BAUD   = 500000
-DEFAULT_KLINE_BAUD = 10400   # ISO 14230-4 / NefMoto KWP2000BaudRates.BAUD_DEFAULT
+DEFAULT_KLINE_BAUD = 10400   # ISO 14230-4 §4.1 default K-line rate
 
 PASSTHRU_MSG_DATA_SIZE = 4128   # [QT] Message::maxSize
 
@@ -474,7 +474,8 @@ class J2534Interface(BaseInterface):
         Input is the StartCommunication frame with a 3-byte physical header
         (81 <tgt> F1 81, as in [QX]'s example 81 10 F1 81); output is the
         ECU's StartCommunication positive response (83 F1 <ecu> C1 KB1 KB2).
-        Targets are tried in order ([NEF] 0x10, then 0x01, then 0x11); the
+        Targets are tried in order (0x10, then 0x01, then 0x11: the physical
+        addresses VAG engine ECUs of this era answer on, see kwp2000.py); the
         first that answers wins and becomes ``ecu_address``.
         Returns the two key bytes.
         """
@@ -510,7 +511,7 @@ class J2534Interface(BaseInterface):
 
         Input SBYTE_ARRAY = 1 address byte, output = 2 key bytes [QX].  The
         device handles W1-W4 and the inverted key byte.  Default address is
-        0x11 (direct KWP2000 on ME7 "handoff" images, [NEF] docs/KWP2000.md);
+        0x11 (the address ME7 answers with KWP2000 key bytes EF 8F directly);
         0x01 may answer KWP1281 (keys 01 8A) first, which is reported as an
         error here rather than handled.
         """

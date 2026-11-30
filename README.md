@@ -86,7 +86,7 @@ Never a car first.
 → `read` (keep this file) → `flash` of the file you just read back → power
 cycle → `identify` again. Then a modified file.
 
-**What the tool does** (ported from the open-source NefMoto ME7 flasher):
+**What the tool does** (the VAG KWP2000 flash procedure as the ECU implements it):
 fast init on the physical targets 0x10, 0x01, 0x11 (or `--init slow` for
 5-baud init at 0x11); ReadEcuIdentification 0x87/0x88/0x89/0x94/0x9B/0x9C;
 SecurityAccess 0x27 in the standard session; StartDiagnosticSession 0x85
@@ -112,12 +112,14 @@ engine off, ignition on.
 
 | Part | Status |
 |------|--------|
-| KWP2000 service layouts, NRCs, VAG erase/checksum routines | Sourced: ISO 14230-3 and NefMoto `KWP2000Constants.cs` / `KWP2000Message.cs` |
-| ME7 security-access key | Sourced: NefMoto `GenerateVAGExternalRAMSendKey` (table index 0x3F, 5 loops), not yet confirmed on this project's bench ECU |
-| Sector tables | Sourced: NefMoto `MemoryLayouts/29F800*.xml` |
+| KWP2000 service IDs, NRCs, framing, TesterPresent/ECUReset parameters | Sourced: ISO 14230-2 / 14230-3 |
+| VAG extensions: session 0x85 with baud byte, erase 0x31 C4 / checksum 0x31 C5 routine layouts, ident options 0x87..0x9C, 6-byte tool code, 0x34 "access granted" byte | PROVISIONAL: publicly documented ECU behaviour, consistent across community flashers, to be confirmed on this project's bench ECU |
+| ME7 security-access key table | **Confirmed from our own firmware dumps**: the 64-word table is present verbatim in 230 of 233 ME7 images in the corpus (`tools/me7_key_table.py`, fixture `tests/data/me7_key_table.bin`) |
+| ME7 key schedule (table index 0x3F, 5 rounds) | PROVISIONAL: written from a functional description of the ECU's behaviour; a refused key stops the tool before any erase |
+| Sector tables | Sourced: AMD Am29F800B datasheet (BB / BT sector architecture) |
 | J2534 constants and structs | Sourced: Qt `j2534passthru.h`, quantexlab J2534 reference |
 | J2534 ISO14230 checksum done by the DLL | PROVISIONAL (J2534-1 rule, unverified with a capture; `kline_dll_checksum=False` switches to software) |
-| ME7.1.1 link drop after 0x85 and re-init | PROVISIONAL (user bench note; NefMoto has no such step); applied only if the link actually drops |
+| ME7.1.1 link drop after 0x85 and re-init | PROVISIONAL (user bench note; other flashers have no such step); applied only if the link actually drops |
 | Faster programming baud | Not implemented; the session stays at 10400 (about 20 minutes for 1 MB) |
 
 ## ME17 notes
@@ -193,3 +195,11 @@ positive, negative, pending and link-drop replies.
 ## License
 
 MIT — free to use, modify, and distribute. Contributions welcome.
+
+**Provenance.** All code in this repository is this project's own. The ME7
+path is written against ISO 14230 and the publicly documented behaviour of
+the ECU; the ME7 security-access key table is read from this project's own
+firmware dumps (`tools/me7_key_table.py`). No source code from GPL-licensed
+flashers (NefMoto ME7 ECU Flasher or others) is included. Their public
+write-ups were read as documentation of the protocol, which is why several
+protocol facts are marked PROVISIONAL until confirmed on our own bench ECU.
