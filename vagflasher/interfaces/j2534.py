@@ -147,17 +147,21 @@ DEFAULT_KLINE_BAUD = 10400   # ISO 14230-4 / NefMoto KWP2000BaudRates.BAUD_DEFAU
 PASSTHRU_MSG_DATA_SIZE = 4128   # [QT] Message::maxSize
 
 
+# J2534 is a Windows API: its ``unsigned long`` is 32 bits on every Windows
+# build.  ctypes.c_ulong is 64 bits on Linux, so the structs use c_uint32.
+ULONG = ctypes.c_uint32
+
+
 class PASSTHRU_MSG(ctypes.Structure):
-    """J2534-1 v04.04 PASSTHRU_MSG [QT]: six unsigned longs then Data[4128].
-    ``unsigned long`` is 32-bit on Windows (both 32- and 64-bit), so the
-    struct is 24 + 4128 = 4152 bytes."""
+    """J2534-1 v04.04 PASSTHRU_MSG [QT]: six unsigned longs then Data[4128],
+    24 + 4128 = 4152 bytes."""
     _fields_ = [
-        ("ProtocolID",     ctypes.c_ulong),
-        ("RxStatus",       ctypes.c_ulong),
-        ("TxFlags",        ctypes.c_ulong),
-        ("Timestamp",      ctypes.c_ulong),
-        ("DataSize",       ctypes.c_ulong),
-        ("ExtraDataIndex", ctypes.c_ulong),
+        ("ProtocolID",     ULONG),
+        ("RxStatus",       ULONG),
+        ("TxFlags",        ULONG),
+        ("Timestamp",      ULONG),
+        ("DataSize",       ULONG),
+        ("ExtraDataIndex", ULONG),
         ("Data",           ctypes.c_ubyte * PASSTHRU_MSG_DATA_SIZE),
     ]
 
@@ -178,17 +182,17 @@ class PASSTHRU_MSG(ctypes.Structure):
 
 class SCONFIG(ctypes.Structure):
     """[QX] { unsigned long Parameter; unsigned long Value; }"""
-    _fields_ = [("Parameter", ctypes.c_ulong), ("Value", ctypes.c_ulong)]
+    _fields_ = [("Parameter", ULONG), ("Value", ULONG)]
 
 
 class SCONFIG_LIST(ctypes.Structure):
     """[QX] { unsigned long NumOfParams; SCONFIG *ConfigPtr; }"""
-    _fields_ = [("NumOfParams", ctypes.c_ulong), ("ConfigPtr", ctypes.POINTER(SCONFIG))]
+    _fields_ = [("NumOfParams", ULONG), ("ConfigPtr", ctypes.POINTER(SCONFIG))]
 
 
 class SBYTE_ARRAY(ctypes.Structure):
     """[QX] FIVE_BAUD_INIT in/out: { unsigned long NumOfBytes; unsigned char *BytePtr; }"""
-    _fields_ = [("NumOfBytes", ctypes.c_ulong), ("BytePtr", ctypes.POINTER(ctypes.c_ubyte))]
+    _fields_ = [("NumOfBytes", ULONG), ("BytePtr", ctypes.POINTER(ctypes.c_ubyte))]
 
 
 def pack_passthru_msg(protocol_id: int, data: bytes, tx_flags: int = 0) -> bytes:
@@ -351,11 +355,11 @@ class J2534Interface(BaseInterface):
         self._load_dll()
         dll = self._dll
         assert dll is not None
-        dev_id = ctypes.c_ulong(0)
+        dev_id = ULONG(0)
         self._check(dll.PassThruOpen(None, ctypes.byref(dev_id)), "PassThruOpen")
         self._device_id = dev_id.value
 
-        chan_id = ctypes.c_ulong(0)
+        chan_id = ULONG(0)
         flags = ISO9141_K_LINE_ONLY if self.is_kline else 0
         try:
             self._check(
@@ -409,7 +413,7 @@ class J2534Interface(BaseInterface):
         m = PASSTHRU_MSG.make(self.protocol_id, mask, tx_flags)
         p = PASSTHRU_MSG.make(self.protocol_id, pattern, tx_flags)
         f = PASSTHRU_MSG.make(self.protocol_id, flow, tx_flags) if flow is not None else None
-        fid = ctypes.c_ulong(0)
+        fid = ULONG(0)
         self._check(
             self._dll.PassThruStartMsgFilter(
                 self._channel_id, ftype, ctypes.byref(m), ctypes.byref(p),
@@ -547,14 +551,14 @@ class J2534Interface(BaseInterface):
 
     def _write(self, data: bytes, timeout_ms: int, tx_flags: int = 0) -> None:
         msg = PASSTHRU_MSG.make(self.protocol_id, data, tx_flags)
-        n = ctypes.c_ulong(1)
+        n = ULONG(1)
         self._check(self._dll.PassThruWriteMsgs(self._channel_id, ctypes.byref(msg),
                                                 ctypes.byref(n), timeout_ms),
                     "PassThruWriteMsgs")
 
     def _read_one(self, timeout_ms: int) -> PASSTHRU_MSG | None:
         msg = PASSTHRU_MSG()
-        n = ctypes.c_ulong(1)
+        n = ULONG(1)
         ret = self._dll.PassThruReadMsgs(self._channel_id, ctypes.byref(msg), ctypes.byref(n),
                                          timeout_ms)
         if ret in (ERR_TIMEOUT, ERR_BUFFER_EMPTY) or n.value == 0:

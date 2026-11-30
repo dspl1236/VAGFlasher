@@ -38,6 +38,7 @@ class TestPassThruMsg:
         lst = j.SCONFIG_LIST()
         # NumOfParams (4) + pointer (4 or 8), padded to pointer alignment
         assert ctypes.sizeof(lst) in (8, 16)
+        assert ctypes.sizeof(j.SBYTE_ARRAY) in (8, 16)
 
 
 class TestConstants:
