@@ -154,9 +154,10 @@ class TestSA2:
         assert len(k) == 4
 
     def test_me7_deterministic(self):
-        seed = bytes([0x12, 0x34])
+        seed = bytes([0x12, 0x34, 0x56, 0x78])
         k = resolve_sa2("ME7", seed)
-        assert len(k) == 2
+        assert len(k) == 4
+        assert k == resolve_sa2("ME7", seed)
 
     def test_unknown_key_raises(self):
         with pytest.raises(SA2Error, match="Unknown BCB key"):

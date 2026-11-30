@@ -1,0 +1,485 @@
+"""
+Bosch ME7.x (C167, KWP2000 over K-line) flash platform.
+
+Covers ME7.1 / ME7.1.1 / ME7.5 engine ECUs with a 1 MB 29F800 flash mapped
+at 0x800000 (file offset 0 = 0x800000).  512 KB files are calibration
+extracts and are refused.
+
+Sequence (NefMoto ME7 ECU Flasher, Communication/KWP2000Operations.cs
+WriteExternalFlashOperation and EnableProgrammingSession; docs/KWP2000.md):
+  1. Fast init (StartCommunication) — done by the interface.
+  2. ReadEcuIdentification 0x87 / 0x88 / 0x89 / 0x94 / 0x9B / 0x9C.
+  3. SecurityAccess in the standard session ("PreNegotiateSecurity": some
+     images answer StartDiagnosticSession 0x85 with 7F 10 33 until logged in).
+  4. StartDiagnosticSession 0x85 (programming) with the baud-rate byte.
+     NRC 0x22 = engine speed not zero.  The ECU then runs its flash kernel
+     from external RAM.
+  5. SecurityAccess again inside the programming session (the kernel may hand
+     out an all-zero seed; the key is still sent).
+  6. Per flash sector:  EraseFlash 0x31 C4 → poll 0x33 C4 → RequestDownload
+     0x34 → TransferData 0x36 … → RequestTransferExit 0x37 →
+     ValidateFlashChecksum 0x31 C5 / 0x33 C5.
+  7. ECUReset 0x11 0x01; the ECU runs the RAM kernel until a full power cycle.
+
+ME7.1.1 note (PROVISIONAL): the user's bench notes say the ECU drops the
+K-line after the 0x85 response and must be re-initialised before the
+programming-session login.  NefMoto has no such step.  This platform probes
+the link after 0x85 and re-runs fast init only if the probe times out, for
+both variants, so the behaviour is harmless where the link stays up.
+
+Sector tables: NefMoto MemoryLayouts/29F800BB.MemoryLayout.xml (default,
+flash ID 0x2258), 29F800BT.MemoryLayout.xml (ID 0x22D6) and
+29F800.MemoryLayout.xml (uniform).  KWP cannot read the flash ID, so the
+layout is a user choice; a wrong boot-cluster layout fails at the erase of
+the small sectors ([NEF] docs/KWP2000.md "Flash layout (BT vs BB)").
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from rich.console import Console
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
+
+from ..interfaces.base import BaseInterface, InterfaceError
+from ..protocols import kwp2000 as kwp
+from ..protocols.kwp2000 import NRC, FlashStatus, IdentOption, KWPResponse, Session
+from ..protocols.sa2 import sa2_me7
+
+console = Console()
+
+FLASH_BASE = 0x800000           # [NEF] MemoryLayouts BaseAddress 8388608
+FLASH_SIZE = 0x100000           # 29F800: 1 MB
+PROGRAMMING_BAUD = 10400        # stay at the connect rate; see README (PROVISIONAL for faster)
+PENDING_MAX = 60                # max 0x78 replies per request
+ERASE_POLL_INTERVAL = 0.5       # s between 0x33 C4 polls
+ERASE_POLL_MAX = 240            # 2 minutes
+LINK_PROBE_TIMEOUT_MS = 1500
+
+# Sector sizes in bytes, lowest address first. Source: NefMoto MemoryLayouts/*.xml.
+SECTOR_LAYOUTS: dict[str, tuple[int, ...]] = {
+    "29F800BB": (0x4000, 0x2000, 0x2000, 0x8000) + (0x10000,) * 15,   # bottom boot, ID 0x2258
+    "29F800BT": (0x10000,) * 15 + (0x8000, 0x2000, 0x2000, 0x4000),   # top boot, ID 0x22D6
+    "29F800":   (0x10000,) * 16,                                        # uniform
+}
+DEFAULT_LAYOUT = "29F800BB"
+assert all(sum(v) == FLASH_SIZE for v in SECTOR_LAYOUTS.values())
+
+# VAG part-number pattern as used by MESevenTool (meseventool/ecu_id.py _PN_RE).
+PART_NUMBER_RE = re.compile(
+    rb"(?:[0-9][A-Z][0-9]{6,7}[A-Z]{0,4}"      # 8D0907551M, 4Z7907551AA, 4D1907558
+    rb"|0[0-9][A-Z][0-9]{6}[A-Z]{0,4}"          # 06A906032DL, 06B906018
+    rb"|022906032[A-Z]{0,4}|021906018[A-Z]{0,4})"
+)
+IDENT_OPTIONS: tuple[IdentOption, ...] = (
+    IdentOption.VAG_SPARE_PART_NUMBER,
+    IdentOption.VAG_ECU_SOFTWARE_NUMBER,
+    IdentOption.VAG_ECU_SOFTWARE_VERSION,
+    IdentOption.SUPPLIER_ECU_SOFTWARE_NUMBER,
+    IdentOption.CALIBRATION_IDENTIFIER,
+    IdentOption.FLASH_STATUS,
+)
+
+
+class ME7FlashError(Exception):
+    pass
+
+
+@dataclass
+class FlashBlock:
+    """One flash sector: absolute ECU address and its data."""
+    address: int
+    data: bytes
+
+    @property
+    def size(self) -> int:
+        return len(self.data)
+
+    @property
+    def end(self) -> int:
+        return self.address + self.size - 1
+
+
+@dataclass
+class ECUIdentity:
+    part_number: str = ""
+    software_number: str = ""
+    software_version: str = ""
+    supplier_software_number: str = ""
+    calibration_id: str = ""
+    flash_status: FlashStatus | None = None
+    raw: dict[int, bytes] = field(default_factory=dict)
+
+    @property
+    def ram_kernel(self) -> bool:
+        """[NEF] docs/KWP2000.md: ident text THIS-IS-THE-RAM-PROGRAM (hyphens vary)
+        means the ECU is still on the programming kernel from an earlier write."""
+        text = " ".join(kwp.ident_ascii(v) for v in self.raw.values()).upper()
+        return "RAM" in text and "PROGRAM" in text and "THIS" in text
+
+    def lines(self) -> list[str]:
+        out = [
+            f"Part number        : {self.part_number or '-'}",
+            f"Software number    : {self.software_number or '-'}",
+            f"Software version   : {self.software_version or '-'}",
+            f"Supplier SW number : {self.supplier_software_number or '-'}",
+            f"Calibration id     : {self.calibration_id or '-'}",
+        ]
+        if self.flash_status:
+            fs = self.flash_status
+            out.append(f"Flash status       : consistency=0x{fs.consistency:02X} attempts={fs.attempts} "
+                       f"ok={fs.successful} preconditions=0x{fs.preconditions:02X}")
+        if self.ram_kernel:
+            out.append("WARNING            : ECU is running its RAM programming kernel "
+                       "(power-cycle before flashing)")
+        return out
+
+
+def normalize_part_number(pn: str) -> str:
+    return re.sub(r"[^0-9A-Z]", "", pn.upper())
+
+
+def rom_part_numbers(data: bytes) -> list[str]:
+    """Distinct VAG part numbers found in the ROM string table (MESevenTool rule)."""
+    seen: list[str] = []
+    for m in PART_NUMBER_RE.finditer(data):
+        pn = m.group(0).decode("ascii")
+        if pn not in seen:
+            seen.append(pn)
+    return seen
+
+
+def validate_rom(data: bytes) -> None:
+    """Refuse anything but a full 1 MB image (512 KB = calibration extract)."""
+    if len(data) != FLASH_SIZE:
+        kb = len(data) // 1024
+        hint = " (a 512 KB file is a calibration extract, not a flashable image)" if kb == 512 else ""
+        raise ME7FlashError(f"ME7 image must be exactly {FLASH_SIZE // 1024} KB, got {kb} KB{hint}")
+
+
+def split_into_sectors(data: bytes, layout: str = DEFAULT_LAYOUT,
+                       base: int = FLASH_BASE) -> list[FlashBlock]:
+    """Cut a 1 MB image into FlashBlocks following the sector table."""
+    validate_rom(data)
+    try:
+        sizes = SECTOR_LAYOUTS[layout]
+    except KeyError:
+        raise ME7FlashError(f"Unknown flash layout {layout!r}; choose from {list(SECTOR_LAYOUTS)}")
+    blocks, off = [], 0
+    for sz in sizes:
+        blocks.append(FlashBlock(base + off, data[off:off + sz]))
+        off += sz
+    return blocks
+
+
+class ME7Platform:
+    """
+    ME7.x KWP2000 flash sequence.
+
+    Usage:
+        async with J2534Interface(protocol="iso14230") as iface:
+            platform = ME7Platform(iface, variant="me711")
+            ident = await platform.identify()
+            await platform.flash(split_into_sectors(data), rom=data)
+    """
+
+    def __init__(
+        self,
+        interface: BaseInterface,
+        variant: str = "me7",
+        layout: str = DEFAULT_LAYOUT,
+        force: bool = False,
+        on_progress: Callable[[str], None] | None = None,
+    ):
+        self.iface = interface
+        self.variant = variant.lower()
+        self.layout = layout
+        self.force = force
+        self._on_progress = on_progress or (lambda msg: console.print(f"  {msg}"))
+        self.identity: ECUIdentity | None = None
+        self.max_block_size = kwp.DEFAULT_MAX_BLOCK_SIZE
+        self.security_level = 0x01
+        self._unlocked = False
+
+    def _log(self, msg: str) -> None:
+        self._on_progress(msg)
+
+    # ── Transport helpers ───────────────────────────────────────────────────
+
+    async def _send(self, request: bytes, timeout_ms: int = 2000) -> KWPResponse:
+        """Send a request; on 7F xx 78 keep reading (K-line: the ECU sends
+        the final answer later, the request is not repeated)."""
+        raw = await self.iface.transact(request, timeout_ms)
+        resp = kwp.parse_response(raw)
+        pending = 0
+        while resp.pending:
+            pending += 1
+            if pending > PENDING_MAX:
+                raise ME7FlashError("Too many 0x78 responsePending replies")
+            receive = getattr(self.iface, "receive", None)
+            if receive is not None:
+                raw = await receive(max(timeout_ms, 5000))
+            else:
+                await asyncio.sleep(0.5)
+                raw = await self.iface.transact(request, timeout_ms)
+            resp = kwp.parse_response(raw)
+        return resp
+
+    def _assert_ok(self, resp: KWPResponse, context: str) -> None:
+        if not resp.ok:
+            raise ME7FlashError(f"{context} failed: NRC {resp.nrc_name()}")
+
+    async def tester_present(self) -> None:
+        resp = await self._send(kwp.req_tester_present(response_required=True))
+        self._assert_ok(resp, "TesterPresent")
+
+    # ── Identification ──────────────────────────────────────────────────────
+
+    async def identify(self) -> ECUIdentity:
+        """Read the identification options; tolerant of options the ECU rejects."""
+        ident = ECUIdentity()
+        for opt in IDENT_OPTIONS:
+            resp = await self._send(kwp.req_read_ecu_identification(opt))
+            if not resp.ok:
+                self._log(f"ident 0x{int(opt):02X}: NRC {resp.nrc_name()}")
+                continue
+            if not resp.data or resp.data[0] != opt:
+                self._log(f"ident 0x{int(opt):02X}: unexpected echo {resp.data.hex()}")
+                continue
+            value = resp.data[1:]
+            ident.raw[int(opt)] = value
+            if opt == IdentOption.VAG_SPARE_PART_NUMBER:
+                ident.part_number = kwp.ident_ascii(value)
+            elif opt == IdentOption.VAG_ECU_SOFTWARE_NUMBER:
+                ident.software_number = kwp.ident_ascii(value)
+            elif opt == IdentOption.VAG_ECU_SOFTWARE_VERSION:
+                ident.software_version = kwp.ident_ascii(value)
+            elif opt == IdentOption.SUPPLIER_ECU_SOFTWARE_NUMBER:
+                ident.supplier_software_number = kwp.ident_ascii(value)
+            elif opt == IdentOption.CALIBRATION_IDENTIFIER:
+                ident.calibration_id = kwp.ident_ascii(value)
+            elif opt == IdentOption.FLASH_STATUS and len(value) >= 4:
+                ident.flash_status = FlashStatus.parse(value)
+        self.identity = ident
+        for line in ident.lines():
+            self._log(line)
+        return ident
+
+    def check_part_number(self, rom: bytes, ident: ECUIdentity) -> None:
+        """Refuse a file whose part number does not match the ECU unless --force."""
+        ecu_pn = normalize_part_number(ident.part_number)
+        file_pns = [normalize_part_number(p) for p in rom_part_numbers(rom)]
+        if not ecu_pn:
+            msg = "ECU did not report a part number (ident 0x87)"
+        elif not file_pns:
+            msg = "no VAG part number found in the file"
+        elif ecu_pn not in file_pns and ecu_pn[:9] not in {p[:9] for p in file_pns}:
+            msg = f"part number mismatch: ECU {ident.part_number} vs file {', '.join(rom_part_numbers(rom))}"
+        else:
+            if ecu_pn not in file_pns:
+                self._log(f"Part number family match only: ECU {ident.part_number}, "
+                          f"file {', '.join(rom_part_numbers(rom))}")
+            return
+        if self.force:
+            self._log(f"WARNING: {msg} — continuing because --force was given")
+            return
+        raise ME7FlashError(f"{msg} (use --force to override)")
+
+    # ── Session / security ──────────────────────────────────────────────────
+
+    async def security_access(self) -> None:
+        """SecurityAccess 0x27 with the NefMoto ME7 key (sa2_me7).
+        Aborts before any write when the key is refused."""
+        resp = await self._send(kwp.req_security_access_seed(self.security_level))
+        self._assert_ok(resp, "SecurityAccess requestSeed")
+        if not resp.data or resp.data[0] != self.security_level:
+            raise ME7FlashError(f"SecurityAccess: unexpected seed reply {resp.data.hex()}")
+        seed = resp.data[1:]
+        if len(seed) < 4:
+            # [NEF] a seed with no bytes means already unlocked
+            if not any(seed):
+                self._log("Security access: ECU already unlocked (empty seed).")
+                self._unlocked = True
+                return
+            raise ME7FlashError(f"SecurityAccess: unexpected seed length {len(seed)}")
+        key = sa2_me7(seed[:4])
+        resp = await self._send(kwp.req_security_access_key(self.security_level, key))
+        if not resp.ok:
+            raise ME7FlashError(
+                f"SecurityAccess key refused: NRC {resp.nrc_name()}. "
+                "Nothing has been written. The ME7 key algorithm is ported from NefMoto "
+                "(key table index 0x3F); if this ECU uses another index the flash cannot proceed."
+            )
+        if len(resp.data) < 2 or resp.data[1] != kwp.SECURITY_ACCESS_GRANTED:
+            raise ME7FlashError(f"SecurityAccess: key not accepted, reply {resp.data.hex()}")
+        self._unlocked = True
+        self._log("Security access granted.")
+
+    async def start_programming_session(self) -> None:
+        """Standard-session login → 0x10 0x85 <baud> → link check → login again."""
+        self._log("Security access (standard session)...")
+        await self.security_access()
+
+        self._log("Starting programming session (0x85)...")
+        resp = await self._send(kwp.req_start_diagnostic_session(Session.PROGRAMMING, PROGRAMMING_BAUD),
+                                timeout_ms=5000)
+        if not resp.ok:
+            if resp.nrc == NRC.CONDITIONS_NOT_CORRECT:
+                raise ME7FlashError("StartDiagnosticSession(programming) refused with NRC 0x22: "
+                                    "engine speed is not zero (engine must be off, ignition on)")
+            self._assert_ok(resp, "StartDiagnosticSession(programming)")
+
+        # ME7.1.1 (PROVISIONAL): the ECU may drop the link while it moves to its RAM kernel.
+        await asyncio.sleep(0.5 if self.variant != "me711" else 1.5)
+        try:
+            await self._send(kwp.req_tester_present(), timeout_ms=LINK_PROBE_TIMEOUT_MS)
+        except (InterfaceError, ME7FlashError):
+            reconnect = getattr(self.iface, "reconnect", None)
+            if reconnect is None:
+                raise ME7FlashError("Link dropped after programming session and interface cannot re-init")
+            self._log("Link dropped after 0x85 — re-initialising K-line...")
+            await reconnect()
+            await self._send(kwp.req_tester_present(), timeout_ms=LINK_PROBE_TIMEOUT_MS)
+
+        self._log("Security access (programming session)...")
+        await self.security_access()
+
+    # ── Flash primitives ────────────────────────────────────────────────────
+
+    async def erase(self, block: FlashBlock) -> None:
+        resp = await self._send(kwp.req_erase_flash(block.address, block.end), timeout_ms=10000)
+        if not resp.ok and resp.nrc != NRC.ROUTINE_NOT_COMPLETE:
+            raise ME7FlashError(
+                f"EraseFlash 0x{block.address:06X}-0x{block.end:06X} failed: NRC {resp.nrc_name()}"
+                + (" (wrong flash layout? try --layout 29F800BT)" if resp.nrc == NRC.GENERAL_REJECT else "")
+            )
+        for _ in range(ERASE_POLL_MAX):
+            resp = await self._send(kwp.req_erase_flash_result(), timeout_ms=10000)
+            if resp.ok:
+                if len(resp.data) >= 2 and resp.data[0] == kwp.VAGRoutine.ERASE_FLASH:
+                    if resp.data[1] == 0:
+                        return
+                    raise ME7FlashError(f"EraseFlash result status 0x{resp.data[1]:02X}")
+                raise ME7FlashError(f"EraseFlash: unexpected result {resp.data.hex()}")
+            if resp.nrc in (NRC.ROUTINE_NOT_COMPLETE, NRC.BUSY_REPEAT_REQUEST):
+                await asyncio.sleep(ERASE_POLL_INTERVAL)
+                continue
+            raise ME7FlashError(f"EraseFlash result failed: NRC {resp.nrc_name()}")
+        raise ME7FlashError("EraseFlash did not complete in time")
+
+    async def request_download(self, block: FlashBlock) -> None:
+        resp = await self._send(kwp.req_request_download(block.address, block.size), timeout_ms=5000)
+        self._assert_ok(resp, f"RequestDownload 0x{block.address:06X}")
+        if resp.data:
+            self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
+
+    async def transfer(self, block: FlashBlock, label: str, progress: Progress | None = None,
+                       task=None) -> None:
+        chunk_len = max(1, min(self.max_block_size, kwp.MAX_PAYLOAD) - 1)
+        off = 0
+        while off < block.size:
+            chunk = block.data[off:off + chunk_len]
+            resp = await self._send(kwp.req_transfer_data(chunk), timeout_ms=5000)
+            self._assert_ok(resp, f"TransferData {label} @ +0x{off:05X}")
+            off += len(chunk)
+            if progress is not None:
+                progress.advance(task, len(chunk))
+        resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
+        self._assert_ok(resp, f"RequestTransferExit {label}")
+
+    async def verify_checksum(self, block: FlashBlock) -> bool:
+        """0x31 C5 range checksum; False if the ECU has no checksum routine."""
+        crc16 = kwp.range_crc32(block.data) & 0xFFFF
+        resp = await self._send(kwp.req_validate_flash_checksum(block.address, block.end, crc16),
+                                timeout_ms=10000)
+        if not resp.ok:
+            if resp.nrc in (NRC.SUB_FUNCTION_NOT_SUPPORTED, NRC.SERVICE_NOT_SUPPORTED):
+                self._log("  ECU has no checksum routine (0xC5); skipping verify.")
+                return False
+            if resp.nrc != NRC.ROUTINE_NOT_COMPLETE:
+                raise ME7FlashError(f"ValidateFlashChecksum failed: NRC {resp.nrc_name()}")
+        for _ in range(ERASE_POLL_MAX):
+            resp = await self._send(kwp.req_validate_flash_checksum_result(), timeout_ms=10000)
+            if resp.ok:
+                if len(resp.data) >= 2 and resp.data[1] == 0:
+                    return True
+                raise ME7FlashError(f"Checksum verify of 0x{block.address:06X} failed: {resp.data.hex()}")
+            if resp.nrc in (NRC.ROUTINE_NOT_COMPLETE, NRC.BUSY_REPEAT_REQUEST):
+                await asyncio.sleep(ERASE_POLL_INTERVAL)
+                continue
+            raise ME7FlashError(f"ValidateFlashChecksum result failed: NRC {resp.nrc_name()}")
+        raise ME7FlashError("ValidateFlashChecksum did not complete in time")
+
+    async def ecu_reset(self) -> None:
+        try:
+            resp = await self._send(kwp.req_ecu_reset(0x01), timeout_ms=3000)
+            if not resp.ok:
+                self._log(f"ECUReset refused: NRC {resp.nrc_name()} (power-cycle the ECU)")
+        except InterfaceError:
+            self._log("No reply to ECUReset (normal if the ECU restarted). Power-cycle the ECU.")
+
+    # ── Top-level operations ───────────────────────────────────────────────
+
+    async def flash(self, blocks: list[FlashBlock], rom: bytes | None = None) -> None:
+        """Identify, check, session, security, then erase/write/verify each block."""
+        if rom is not None:
+            validate_rom(rom)
+        ident = self.identity or await self.identify()
+        if ident.ram_kernel and not self.force:
+            raise ME7FlashError("ECU is running its RAM programming kernel from an earlier attempt; "
+                                "power-cycle it first (or --force)")
+        if rom is not None:
+            self.check_part_number(rom, ident)
+
+        self._log(f"ME7 flash: {len(blocks)} sectors, {sum(b.size for b in blocks) // 1024} KB, "
+                  f"variant {self.variant}, layout {self.layout}")
+        await self.start_programming_session()
+        if not self._unlocked:
+            raise ME7FlashError("Not unlocked; refusing to erase")
+
+        total = sum(b.size for b in blocks)
+        with Progress(SpinnerColumn(), TextColumn("  Writing"), BarColumn(),
+                      TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                      console=console, transient=True) as progress:
+            task = progress.add_task("", total=total)
+            for i, block in enumerate(blocks, 1):
+                label = f"sector {i}/{len(blocks)} 0x{block.address:06X} ({block.size // 1024}KB)"
+                self._log(f"Erasing {label}...")
+                await self.erase(block)
+                await self.request_download(block)
+                await self.transfer(block, label, progress, task)
+                if await self.verify_checksum(block):
+                    self._log(f"  {label}: written and verified.")
+                else:
+                    self._log(f"  {label}: written.")
+        self._log("All sectors written. Resetting ECU.")
+        await self.ecu_reset()
+
+    async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
+        """RequestUpload 0x35 → TransferData 0x36 (bare) … → 0x37.
+        Uses the programming session; [NEF] docs/KWP2000.md notes some ME7.1.1
+        images only serve RequestUpload in the development session (0x86)."""
+        if self.identity is None:
+            await self.identify()
+        await self.start_programming_session()
+        resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
+        self._assert_ok(resp, "RequestUpload")
+        if resp.data:
+            self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
+        out = bytearray()
+        with Progress(SpinnerColumn(), TextColumn("  Reading"), BarColumn(),
+                      TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                      console=console, transient=True) as progress:
+            task = progress.add_task("", total=size)
+            while len(out) < size:
+                resp = await self._send(kwp.req_transfer_data(), timeout_ms=5000)
+                self._assert_ok(resp, f"TransferData(read) @ +0x{len(out):06X}")
+                if not resp.data:
+                    raise ME7FlashError("TransferData(read) returned no data")
+                out += resp.data
+                progress.advance(task, len(resp.data))
+        resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
+        self._assert_ok(resp, "RequestTransferExit(read)")
+        return bytes(out[:size])

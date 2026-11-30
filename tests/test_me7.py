@@ -1,0 +1,257 @@
+"""ME7 platform against the scripted FakeKLineInterface."""
+import pytest
+
+from tests.fake_kline import DROP, PENDING, FakeKLineInterface, negative, positive
+from vagflasher.platforms import me7
+from vagflasher.platforms.me7 import ME7FlashError, ME7Platform
+from vagflasher.protocols.sa2 import sa2_me7
+
+PN = b"8D0907551M"
+SEED = bytes([0x12, 0x34, 0x56, 0x78])
+KEY = sa2_me7(SEED)
+
+
+def make_rom(pn: bytes = PN) -> bytes:
+    rom = bytearray(b"\xFF" * me7.FLASH_SIZE)
+    rom[0x10000:0x10000 + len(pn)] = pn
+    return bytes(rom)
+
+
+def script_ecu(fake: FakeKLineInterface, *, pn: bytes = PN, session_nrc: int | None = None,
+               key_nrc: int | None = None, drop_after_session: bool = False,
+               pending_erase: bool = True, checksum_supported: bool = True) -> FakeKLineInterface:
+    # identification
+    fake.on(bytes([0x1A, 0x87]), positive(0x1A, 0x87, *pn))
+    fake.on(bytes([0x1A, 0x88]), positive(0x1A, 0x88, *b"0261207931"))
+    fake.on(bytes([0x1A, 0x89]), negative(0x1A, 0x12))
+    fake.on(bytes([0x1A, 0x94]), positive(0x1A, 0x94, *b"4D0907551M  0001"))
+    fake.on(bytes([0x1A, 0x9B]), positive(0x1A, 0x9B, *b"1.8L R4/5VT     "))
+    fake.on(bytes([0x1A, 0x9C]), positive(0x1A, 0x9C, 0x00, 0x01, 0x01, 0x00))
+    # security: standard-session login gives a seed, kernel login gives zeros
+    fake.on(bytes([0x27, 0x01]), positive(0x27, 0x01, *SEED), positive(0x27, 0x01, 0, 0, 0, 0))
+    if key_nrc is not None:
+        fake.on(bytes([0x27, 0x02]), negative(0x27, key_nrc), prefix=True)
+    else:
+        fake.on(bytes([0x27, 0x02, *KEY]), positive(0x27, 0x02, 0x34))
+        fake.on(bytes([0x27, 0x02, *sa2_me7(bytes(4))]), positive(0x27, 0x02, 0x34))
+    # programming session
+    if session_nrc is not None:
+        fake.on(bytes([0x10, 0x85]), negative(0x10, session_nrc), prefix=True)
+    else:
+        fake.on(bytes([0x10, 0x85]), positive(0x10, 0x85), prefix=True)
+    if drop_after_session:
+        fake.on(bytes([0x3E, 0x01]), DROP, positive(0x3E))
+    else:
+        fake.on(bytes([0x3E, 0x01]), positive(0x3E))
+    # erase: first poll pending, second ok
+    fake.on(bytes([0x31, 0xC4]), positive(0x31, 0xC4), prefix=True)
+    if pending_erase:
+        fake.on(bytes([0x33, 0xC4]), [PENDING, positive(0x33, 0xC4, 0x00)])
+    else:
+        fake.on(bytes([0x33, 0xC4]), positive(0x33, 0xC4, 0x00))
+    fake.on(bytes([0x34]), positive(0x34, 0xFE), prefix=True)
+    fake.on(bytes([0x36]), positive(0x36), prefix=True)
+    fake.on(bytes([0x37]), positive(0x37))
+    if checksum_supported:
+        fake.on(bytes([0x31, 0xC5]), positive(0x31, 0xC5), prefix=True)
+        fake.on(bytes([0x33, 0xC5]), positive(0x33, 0xC5, 0x00))
+    else:
+        fake.on(bytes([0x31, 0xC5]), negative(0x31, 0x12), prefix=True)
+    fake.on(bytes([0x11, 0x01]), positive(0x11, 0x01))
+    return fake
+
+
+def quiet(msgs):
+    return lambda m: msgs.append(m)
+
+
+class TestValidation:
+    def test_refuses_512k(self):
+        with pytest.raises(ME7FlashError, match="calibration extract"):
+            me7.validate_rom(b"\xFF" * 0x80000)
+
+    def test_refuses_wrong_size(self):
+        with pytest.raises(ME7FlashError, match="1024 KB"):
+            me7.validate_rom(b"\xFF" * 0x100001)
+
+    def test_sector_table_sums_to_1mb(self):
+        for name, sizes in me7.SECTOR_LAYOUTS.items():
+            assert sum(sizes) == me7.FLASH_SIZE, name
+        assert len(me7.SECTOR_LAYOUTS["29F800BB"]) == 19
+        assert me7.SECTOR_LAYOUTS["29F800BB"][:4] == (0x4000, 0x2000, 0x2000, 0x8000)
+
+    def test_split_into_sectors_bb(self):
+        blocks = me7.split_into_sectors(make_rom())
+        assert blocks[0].address == 0x800000 and blocks[0].size == 0x4000
+        assert blocks[1].address == 0x804000
+        assert blocks[-1].end == 0x8FFFFF
+        assert b"".join(b.data for b in blocks) == make_rom()
+
+    def test_unknown_layout(self):
+        with pytest.raises(ME7FlashError, match="Unknown flash layout"):
+            me7.split_into_sectors(make_rom(), "29F999")
+
+    def test_rom_part_numbers(self):
+        assert me7.rom_part_numbers(make_rom()) == ["8D0907551M"]
+        assert me7.rom_part_numbers(make_rom(b"06A906032HN")) == ["06A906032HN"]
+
+
+class TestIdentify:
+    async def test_identify_reads_options(self):
+        fake = script_ecu(FakeKLineInterface())
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        ident = await p.identify()
+        assert ident.part_number == "8D0907551M"
+        assert ident.software_number == "0261207931"
+        assert ident.software_version == ""          # NRC 0x12 tolerated
+        assert ident.calibration_id.startswith("1.8L")
+        assert ident.flash_status.attempts == 1
+        assert not ident.ram_kernel
+        assert [r[1] for r in fake.requests(0x1A)] == [0x87, 0x88, 0x89, 0x94, 0x9B, 0x9C]
+
+    async def test_ram_kernel_detected(self):
+        fake = script_ecu(FakeKLineInterface(), pn=b"THIS-IS-THE-RAM-PROGRAM")
+        p = ME7Platform(fake, on_progress=quiet([]))
+        ident = await p.identify()
+        assert ident.ram_kernel
+        with pytest.raises(ME7FlashError, match="RAM programming kernel"):
+            await p.flash(me7.split_into_sectors(make_rom()), rom=make_rom())
+
+
+class TestFlashSequence:
+    async def test_full_sequence_order(self):
+        fake = script_ecu(FakeKLineInterface())
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+
+        sids = [r[0] for r in fake.log]
+        # ident → login → 0x85 → probe → login → (erase, poll, download, transfer..., exit, csum)*19 → reset
+        first_session = sids.index(0x10)
+        assert set(sids[:first_session]) == {0x1A, 0x27}
+        assert fake.log[first_session][:2] == bytes([0x10, 0x85])
+        assert fake.log[first_session + 1] == bytes([0x3E, 0x01])
+        assert fake.log[first_session + 2] == bytes([0x27, 0x01])
+        assert fake.log[first_session + 3][:2] == bytes([0x27, 0x02])
+        assert sids[-1] == 0x11
+        assert len(fake.requests(0x34)) == 19
+        assert len(fake.requests(0x37)) == 19
+        assert len([r for r in fake.log if r[:2] == bytes([0x31, 0xC4])]) == 19
+        # erase precedes download for the first sector
+        erase0 = next(r for r in fake.log if r[:2] == bytes([0x31, 0xC4]))
+        assert erase0[2:8] == bytes([0x80, 0x00, 0x00, 0x80, 0x3F, 0xFF])
+        assert fake.log.index(erase0) < fake.log.index(fake.requests(0x34)[0])
+        # download for sector 1: addr 0x800000 size 0x4000
+        assert fake.requests(0x34)[0] == bytes([0x34, 0x80, 0, 0, 0x00, 0x00, 0x40, 0x00])
+        # transfer chunks: max block 0xFE → 253 data bytes each, total = 1 MB
+        tds = fake.requests(0x36)
+        assert all(len(t) - 1 <= 253 for t in tds)
+        assert sum(len(t) - 1 for t in tds) == me7.FLASH_SIZE
+        assert b"".join(t[1:] for t in tds) == rom
+        # second login got the all-zero seed and still sent a key
+        assert fake.log[first_session + 3] == bytes([0x27, 0x02, *sa2_me7(bytes(4))])
+
+    async def test_pending_erase_uses_receive_not_resend(self):
+        fake = script_ecu(FakeKLineInterface())
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        # one 33 C4 request per sector; the pending answer was consumed via receive()
+        assert len([r for r in fake.log if r == bytes([0x33, 0xC4])]) == 19
+
+    async def test_me711_link_drop_reinit(self):
+        fake = script_ecu(FakeKLineInterface(), drop_after_session=True)
+        rom = make_rom()
+        p = ME7Platform(fake, variant="me711", on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert fake.reconnects == 1
+        assert len(fake.requests(0x34)) == 19
+
+    async def test_engine_running_nrc22(self):
+        fake = script_ecu(FakeKLineInterface(), session_nrc=0x22)
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(ME7FlashError, match="engine speed"):
+            await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert not fake.requests(0x31) and not fake.requests(0x34)
+
+    async def test_key_refused_aborts_before_any_write(self):
+        fake = script_ecu(FakeKLineInterface(), key_nrc=0x35)
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(ME7FlashError, match="key refused"):
+            await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert not fake.requests(0x10) and not fake.requests(0x31) and not fake.requests(0x36)
+
+    async def test_part_number_mismatch_refused_and_forced(self):
+        fake = script_ecu(FakeKLineInterface())
+        rom = make_rom(b"06A906032HN")
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(ME7FlashError, match="part number mismatch"):
+            await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert not fake.requests(0x10)
+        fake2 = script_ecu(FakeKLineInterface())
+        msgs = []
+        p2 = ME7Platform(fake2, force=True, on_progress=quiet(msgs))
+        await p2.flash(me7.split_into_sectors(rom), rom=rom)
+        assert any("--force" in m for m in msgs)
+
+    async def test_part_number_family_match_allowed(self):
+        fake = script_ecu(FakeKLineInterface(), pn=b"8D0907551A")
+        rom = make_rom(b"8D0907551M")
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+
+    async def test_no_checksum_routine_is_tolerated(self):
+        fake = script_ecu(FakeKLineInterface(), checksum_supported=False)
+        rom = make_rom()
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert any("no checksum routine" in m for m in msgs)
+
+    async def test_flash_refuses_512k_before_connecting(self):
+        fake = FakeKLineInterface()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(ME7FlashError):
+            await p.flash([], rom=b"\xFF" * 0x80000)
+        assert fake.log == []
+
+    async def test_wrong_layout_hint_on_erase_reject(self):
+        fake = script_ecu(FakeKLineInterface())
+        fake.rules = [r for r in fake.rules if r.request[:2] != bytes([0x31, 0xC4])]
+        fake.on(bytes([0x31, 0xC4]), negative(0x31, 0x10), prefix=True)
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(ME7FlashError, match="29F800BT"):
+            await p.flash(me7.split_into_sectors(rom), rom=rom)
+
+
+class TestRead:
+    async def test_read_ecu(self):
+        fake = script_ecu(FakeKLineInterface())
+        payload = bytes(range(256)) * 16          # 4 KB
+        chunks = [payload[i:i + 253] for i in range(0, len(payload), 253)]
+        fake.on(bytes([0x35]), positive(0x35, 0xFE), prefix=True)
+        fake.rules = [r for r in fake.rules if r.request != bytes([0x36])]
+        fake.on(bytes([0x36]), *[positive(0x36, *c) for c in chunks])
+        p = ME7Platform(fake, on_progress=quiet([]))
+        data = await p.read_ecu(0x810000, len(payload))
+        assert data == payload
+        assert fake.requests(0x35)[0] == bytes([0x35, 0x81, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00])
+
+
+class TestSA2ME7:
+    def test_nefmoto_algorithm_vectors(self):
+        # Hand-computed from NefMoto GenerateVAGExternalRAMSendKey, index 0x3F = 0x5FBD5DBD, 5 loops
+        assert sa2_me7(bytes([0x00, 0x00, 0x00, 0x00])) == bytes(4)
+        assert sa2_me7(bytes([0x00, 0x00, 0x00, 0x01])) == bytes([0x00, 0x00, 0x00, 0x20])
+        # 0x80000000: loop1 (<<1 wraps to 0)|1 ^K = 0x5FBD5DBC; loop2 <<1 = 0xBF7ABB78;
+        # loop3 (<<1|1)^K = 0x7EF576F1^0x5FBD5DBD = 0x21482B4C; loop4 0x42905698; loop5 0x8520AD30
+        assert sa2_me7(bytes([0x80, 0x00, 0x00, 0x00])) == bytes.fromhex("8520AD30")
+
+    def test_short_seed(self):
+        from vagflasher.protocols.sa2 import SA2Error
+        with pytest.raises(SA2Error):
+            sa2_me7(b"\x12\x34")
