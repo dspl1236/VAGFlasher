@@ -15,6 +15,12 @@ Flash sequence (from RevFlash-J2534 RE + TriCoreTool corpus):
   4. Write calibration blocks (same loop)
   5. ChecksumVerify (Bosch proprietary)
   6. ECUReset
+
+Sourcing status (2026-11-30): the SA2 keys in protocols/sa2.py for this
+platform are PROVISIONAL placeholders (see sa2_vm.py); CheckMemory after each
+block follows the LamboTool RE of MED17 firmware (31 01 02 02, ECU compares
+crc32 & 0xFFFF); the Bosch 0xFF erase service and the RequestDownload-as-erase
+retry loop below are unsourced.  Bench-verify before trusting any of it.
 """
 from __future__ import annotations
 
@@ -26,12 +32,14 @@ from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 
 from ..interfaces.base import BaseInterface
-from ..protocols.sa2 import resolve_sa2
+from ..protocols.sa2 import is_provisional, resolve_sa2
 from ..protocols.uds import (
     NRC,
     Session,
     UDSResponse,
+    check_memory_crc16,
     parse_response,
+    req_check_memory,
     req_diagnostic_session,
     req_request_download,
     req_security_access_key,
@@ -116,6 +124,9 @@ class ME17Platform:
         await self._assert_ok(resp, "SecurityAccess seed request")
 
         seed = resp.data[1:]  # first byte is level echo
+        if is_provisional(self.bcb_key):
+            self._log(f"WARNING: SA2 '{self.bcb_key}' is a PROVISIONAL placeholder, not a sourced "
+                      "algorithm; the ECU is expected to refuse this key (see protocols/sa2_vm.py).")
         key = resolve_sa2(self.bcb_key, seed)
 
         resp = await self._send(req_security_access_key(0x01, key))
@@ -178,7 +189,24 @@ class ME17Platform:
 
         resp = await self._send(req_transfer_exit())
         await self._assert_ok(resp, f"TransferExit {label}")
-        self._log(f"  {label}: written successfully.")
+        if await self.check_memory(block):
+            self._log(f"  {label}: written and CheckMemory OK.")
+        else:
+            self._log(f"  {label}: written successfully.")
+
+    async def check_memory(self, block: FlashBlock) -> bool:
+        """RoutineControl CheckMemory (31 01 02 02) with crc32&0xFFFF of the block.
+        Returns False when the ECU has no such routine (NRC 0x12 / 0x31)."""
+        resp = await self._send(
+            req_check_memory(block.address, block.size, check_memory_crc16(block.data)),
+            timeout_ms=10000,
+        )
+        if resp.ok:
+            return True
+        if resp.nrc in (NRC.SUB_NOT_SUPPORTED, NRC.REQUEST_OUT_OF_RANGE):
+            self._log(f"  CheckMemory not supported by this ECU ({resp.nrc_name()}); skipping.")
+            return False
+        raise ME17FlashError(f"CheckMemory 0x{block.address:06X} failed: NRC {resp.nrc_name()}")
 
     async def tester_present_loop(self, stop_event: asyncio.Event) -> None:
         """Send TesterPresent every 2s to keep the session alive during slow operations."""

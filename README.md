@@ -15,8 +15,8 @@ VCDS/HEX interfaces are not J2534 devices and cannot be used.
 | ECU | Engine | Bus | Status |
 |-----|--------|-----|--------|
 | ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000, J2534 only | **New** — bench-test it first, see [ME7 notes](#me7-notes) |
-| ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP | Milestone 1 |
-| ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | Milestone 1 |
+| ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP | Sequence in place; **security access PROVISIONAL** (needs the SA2 bytecode interpreter), see [ME17 notes](#me17-notes) |
+| ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | same as ME17.5 |
 | EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | CAN / ISO-TP | planned |
 | MED9.1 | Cayenne / Golf V VR6 4.2 | CAN / ISO-TP | planned (issue #4) |
 
@@ -119,6 +119,32 @@ engine off, ignition on.
 | J2534 ISO14230 checksum done by the DLL | PROVISIONAL (J2534-1 rule, unverified with a capture; `kline_dll_checksum=False` switches to software) |
 | ME7.1.1 link drop after 0x85 and re-init | PROVISIONAL (user bench note; NefMoto has no such step); applied only if the link actually drops |
 | Faster programming baud | Not implemented; the session stays at 10400 (about 20 minutes for 1 MB) |
+
+## ME17 notes
+
+The ME17 / EDC17 (TriCore, UDS over CAN) path has the flash sequence
+(DiagnosticSession, SecurityAccess, RequestDownload, TransferData,
+TransferExit, CheckMemory) but **cannot unlock a real ECU yet**:
+
+- **Security access is PROVISIONAL.** The `BiWbBuD101` and `CodeRobert`
+  routines in `protocols/sa2.py` are unsourced placeholders. "BiWbBuD101" is
+  the RLE text-mask of the Bosch BCB Type1 container, not a seed/key
+  algorithm; VAG UDS ECUs derive the key with an SA2 bytecode program carried
+  in the `.frf`/`.odx` SECURITY section. `protocols/sa2_vm.py` is the
+  interface stub for that interpreter; it raises until the opcode set is
+  taken from a documented source. The CLI prints a warning before sending a
+  placeholder key, and the ECU is expected to refuse it (NRC 0x35).
+- **CheckMemory after each block** is RoutineControl `31 01 02 02` with the
+  block's `crc32 & 0xFFFF`, following the LamboTool reverse engineering of
+  MED17.1.1 firmware (the ECU compares only the low 16 bits). The routine id
+  and semantics are sourced; the parameter byte layout (4-byte address,
+  4-byte size, 2-byte CRC) is PROVISIONAL until checked against a flash log.
+  An ECU that answers NRC 0x12/0x31 is treated as "no such routine" and the
+  step is skipped.
+- The Bosch `0xFF` erase service and the erase-by-RequestDownload retry loop
+  in `platforms/me17.py` are unsourced.
+
+Do not point the ME17 path at a car.
 
 ## Hardware
 
