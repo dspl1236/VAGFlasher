@@ -2,7 +2,7 @@
 J2534 PassThru interface.
 
 Wraps any SAE J2534-02 compliant PassThru DLL via ctypes.
-Works with Tactrix OpenPort, VCDS, cheap clone cables, and any other
+Works with Tactrix OpenPort and any other device that ships a J2534 PassThru DLL.
 J2534-compliant device. Does NOT depend on any specific vendor DLL.
 
 The DLL path can be auto-discovered from the Windows registry

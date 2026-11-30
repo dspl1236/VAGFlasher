@@ -42,7 +42,7 @@ VAGFlasher works with any J2534 PassThru device. For the best experience:
 - **[FunkBridge OBD dongle](https://github.com/dspl1236/esp32-isotp-ble-bridge-c7vag)** — ESP32-based wireless OBD bridge.
   Flash the firmware with [FunkFlash-ESP](https://github.com/dspl1236/FunkFlash-ESP).
   Works wirelessly from phone or laptop, no drivers required.
-- **Any J2534 device** (Tactrix OpenPort, VCDS, etc.) — use `--interface j2534`
+- **Any J2534 PassThru device** (Tactrix OpenPort 2.0, other cables that ship a PassThru DLL) — use `--interface j2534`. VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 ## Part of the VAG open-source toolchain
 
