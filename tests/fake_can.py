@@ -44,6 +44,7 @@ class FakeTP20ECU:
     refuse_setup: bool = False
     not_ready_first: bool = False
     spontaneous_channel_test: bool = False
+    silent_params: bool = False            # never answer A0 (Cerberus: not fatal)
     frames_from_tester: list[tuple[int, bytes]] = field(default_factory=list)
     rx_ids: tuple[int, ...] = ()
     opened: bool = False
@@ -122,6 +123,8 @@ class FakeTP20ECU:
         op = data[0]
         if op == tp20.Opcode.PARAMS_REQUEST:
             self._tester_block_size = data[1]
+            if self.silent_params:
+                return
             self._emit(tp20.build_params(tp20.Opcode.PARAMS_RESPONSE, self.block_size, 100, 10))
             return
         if op == tp20.Opcode.CHANNEL_TEST:

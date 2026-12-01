@@ -45,9 +45,11 @@ class TestFrameHelpers:
         assert tp20.decode_time(0x32) == pytest.approx(5.0)
         assert tp20.decode_time(0x4A) == 10.0
         assert tp20.decode_time(0xFF) is None
+        assert tp20.encode_time(0) == 0x00 and tp20.decode_time(0x00) == 0.0
 
     def test_default_params_frame(self):
-        assert tp20.build_params() == bytes.fromhex("A00F8AFF32FF")
+        assert tp20.build_params() == bytes.fromhex("A00F8AFF00FF")     # the dealer tool's frame [CERB]
+        assert tp20.build_params(t3_ms=5) == bytes.fromhex("A00F8AFF32FF")
         p = tp20.parse_params(bytes.fromhex("A10F8AFF4AFF"))
         assert p.block_size == 15 and p.t1_ms == 100.0 and p.t3_ms == 10.0
 
@@ -80,9 +82,32 @@ class TestChannel:
         ids = await ch.connect(0x01)
         assert ids.tester_tx == 0x740 and ids.tester_rx == 0x300
         assert fake.frames_from_tester[0] == (0x200, bytes.fromhex("01C00010000301"))
-        assert fake.frames_from_tester[1] == (0x740, bytes.fromhex("A00F8AFF32FF"))
+        assert fake.frames_from_tester[1] == (0x740, bytes.fromhex("A00F8AFF00FF"))
         assert fake.rx_ids == (0x300,)
         assert ch.ecu_params.block_size == 15 and ch.ecu_params.t3_ms == 10.0
+
+    async def test_missed_params_response_is_not_fatal(self):
+        fake = FakeTP20ECU(silent_params=True).on(bytes([0x3E, 0x01]), positive(0x3E))
+        ch = make_channel(fake)
+        await ch.connect()
+        assert ch.connected and ch.ecu_params is None and "params_missed" in ch.stats
+        assert await ch.transact(bytes([0x3E, 0x01])) == positive(0x3E)
+
+    async def test_cerberus_captured_sequence_replayed(self):
+        """Byte-for-byte the exchange CerberusCAN does live (src/main.cpp 655-770):
+        setup, A0 0F 8A FF 00 FF, single-PDU request 1s LL LL ..., B<seq> ACKs."""
+        fake = FakeTP20ECU(logical_address=0x42).on(bytes([0x18, 0x02, 0xFF, 0x00]), positive(0x18, 0x00))
+        ch = make_channel(fake, ecu_tx_id=0x302)
+        await ch.connect(0x42)
+        assert fake.frames_from_tester[0] == (0x200, bytes.fromhex("42C00010020301"))
+        assert fake.frames_from_tester[1] == (0x740, bytes.fromhex("A00F8AFF00FF"))
+        assert await ch.transact(bytes([0x18, 0x02, 0xFF, 0x00])) == bytes([0x58, 0x00])
+        assert fake.frames_from_tester[2] == (0x740, bytes.fromhex("1000041802FF00"))
+        assert fake.frames_from_tester[3] == (0x740, bytes([0xB1]))
+        # sequence numbers continue across messages per direction
+        await ch.transact(bytes([0x18, 0x02, 0xFF, 0x00]))
+        assert fake.frames_from_tester[4][1][0] == 0x11
+        assert fake.frames_from_tester[5] == (0x740, bytes([0xB2]))
 
     async def test_setup_refused(self):
         fake = FakeTP20ECU(refuse_setup=True)
@@ -160,7 +185,7 @@ class TestChannel:
         await ch.connect()
         assert await ch.transact(bytes([0x3E, 0x01])) == positive(0x3E)
         a1 = [d for cid, d in fake.frames_from_tester if cid == 0x740 and d[0] == 0xA1]
-        assert a1 == [bytes.fromhex("A10F8AFF32FF")]
+        assert a1 == [bytes.fromhex("A10F8AFF00FF")]
 
     async def test_disconnect(self):
         fake = FakeTP20ECU()

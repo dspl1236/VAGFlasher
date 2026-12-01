@@ -7,6 +7,42 @@ frames (11-bit identifiers, 500 kbit/s) supplied by an interface that
 implements ``RawCANBus``.
 
 Sources:
+  [CERB]  CerberusCAN, this project's own firmware (repo CerberusCAN, MIT):
+          ``src/main.cpp`` lines 655-770 (tp20_connect / tp20_send /
+          tp20_recv / tp20_service) and the TP20 command handler at lines
+          1371-1435, read 2026-12-01.  Its framing was taken from a captured
+          dealer-tool session and verified live on a Porsche 958.2 Cayenne
+          (commit f8a8c0c, fw 0.9.19: four door modules, seat memory, DTC read
+          18 02 FF 00 -> 58 00, switching between destinations; commit
+          d630c4c, fw 0.9.25: 60 ms settle after disconnect before re-homing,
+          14/40 failures before, 1/40 after).  From it, verified on the wire:
+            - channel setup on CAN ID 0x200: ``dest C0 00 10 rxlo rxhi 01``
+              where rx is the ID the tester wants the ECU to transmit on
+              (Cerberus picks 0x300 | (dest & 0x0F)); the ECU answers on
+              0x200 + dest, byte 1 == 0xD0 means accepted, bytes 4-5 carry
+              the ID the ECU wants to receive on (``((b5 & 0x0F) << 8) | b4``);
+              600 ms wait;
+            - parameter frame from the tester on the ECU's receive ID:
+              ``A0 0F 8A FF 00 FF`` (mirrors the dealer tool); the ECU answers
+              A1; 400 ms wait, not fatal if missed;
+            - data PDUs: first byte opcode nibble | 4-bit sequence; ``1s`` =
+              last frame of the message, ACK expected; ``2s`` = more frames
+              follow, no ACK; only the first PDU carries the 16-bit
+              big-endian length; 7 payload bytes per continuation PDU;
+              sequence numbers run continuously across messages per
+              direction; frames are sent unpadded;
+            - ACK ``B<nextSeq>`` from the receiver after an ACK-expected PDU
+              (opcodes 0 and 1), ``0xB0 | ((first_byte + 1) & 0x0F)``; the
+              sender waits 300 ms for it; frames with opcode nibble A or B
+              are skipped while receiving data;
+            - keep-alive ``A3`` every 900 ms of idle (the channel dies at
+              about 1 s of silence), answered by ``A1``; close ``A8``;
+            - buffers there: 520-byte request, 1024-byte response, 6000 ms
+              per-frame response window (include/cerberus_config.h:27).
+          CAVEAT: that capture is comfort modules behind the J533 gateway on a
+          958.2, not an engine ECU.  Everything MED9.1-specific stays
+          PROVISIONAL until run: which destination byte, whether 0x01 answers
+          at 0x200 + dest, timing tolerance.
   [FMT]   Frame format as it follows from the frames themselves: the 4-bit
           opcode / 4-bit sequence-number split of the data-frame first byte,
           the 2-byte big-endian length prefix, 7 payload bytes per frame,
@@ -15,37 +51,32 @@ Sources:
           are what the code implements and the tests exercise.
   [JAZDW] jazdw.net/tp20, a community description written from
           presentations and bus logs, read 2026-12-01 (its author: no access
-          to the VW specification, "take any information with a grain of
-          salt").  Every constant that is not derivable from the frame
-          format itself comes from there and is PROVISIONAL until confirmed
-          on this project's own bench ECU:
-            - broadcast CAN ID 0x200 for channel setup, reply on
-              0x200 + logical address;
+          to the VW specification).  Used only for what [CERB] does not
+          cover, all PROVISIONAL:
             - logical address 0x01 = engine control unit;
-            - application type byte 0x01 (KWP);
-            - opcodes C0 setup request, D0 positive setup response,
-              D6..D8 negative, A0/A1 channel parameters, A3 channel test,
-              A4 break, A8 disconnect, 0..3 data, 9/B acknowledgement;
-            - the parameter frame layout (block size, T1..T4) and the timing
-              byte encoding (units in the top two bits: 0.1 / 1 / 10 / 100
-              ms, count in the low six bits — the unit list is from the
-              page, the bit split is the usual reading of its table);
-            - the conventional values A0 0F 8A FF 32 FF and the ECU's habit
-              of assigning the tester CAN ID 0x740 and transmitting on the
-              requested 0x300.
+            - opcodes D6..D8 negative setup response, A4 break, data opcodes
+              0 (ACK expected, more follow) and 3 (no ACK, last), ACK 9
+              (not ready);
+            - the timing byte encoding (units in the top two bits: 0.1 / 1 /
+              10 / 100 ms, count in the low six bits — the unit list is from
+              the page, the bit split is the usual reading of its table) and
+              the meaning of the parameter bytes (block size, T1..T4);
+            - the ECU's habit of assigning the tester CAN ID 0x740.
           The official specification is SAE J2819; it was not consulted.
-  Tester-side choices (block size, T1, T3, keep-alive interval, timeouts)
-  are this module's own and marked PROVISIONAL as to what the ECU tolerates.
+  Tester-side choices not covered above (our receive block size, timeouts
+  beyond [CERB]'s) are this module's own and PROVISIONAL as to what the ECU
+  tolerates.
 
-Field semantics of the 7-byte setup frames [JAZDW]: byte 0 destination
-logical address, byte 1 opcode, bytes 2-3 the CAN ID the *recipient* shall
-listen on (low byte first, high nibble in byte 3 bits 3..0, validity flag bit
-4: set = invalid), bytes 4-5 the CAN ID the recipient shall transmit on, byte
-6 application type.  So the tester's request ``01 C0 00 10 00 03 01`` says
-"ECU: listen on an ID of your choosing (invalid), transmit on 0x300", and the
-ECU's answer ``00 D0 00 03 40 07 01`` says "tester: listen on 0x300, transmit
-on 0x740".  This reading is the one consistent with the worked example and
-is PROVISIONAL until a capture confirms it.
+Field semantics of the 7-byte setup frames [CERB] [JAZDW]: byte 0
+destination logical address, byte 1 opcode, bytes 2-3 the CAN ID the
+*recipient* shall listen on (low byte first, high nibble in byte 3 bits 3..0,
+validity flag bit 4: set = invalid), bytes 4-5 the CAN ID the recipient shall
+transmit on, byte 6 application type.  So the tester's request
+``01 C0 00 10 00 03 01`` says "ECU: listen on an ID of your choosing
+(invalid), transmit on 0x300", and the ECU's answer ``00 D0 00 03 40 07 01``
+says "tester: listen on 0x300, transmit on 0x740".  [CERB] uses bytes 4-5 of
+the answer as its transmit ID and keeps transmitting on what it requested in
+bytes 4-5 of the request, which is this reading, verified live.
 
 Provenance: this module is this project's own code written from the above
 descriptions.  No code from GPL projects (or any other project) is included.
@@ -61,13 +92,13 @@ from typing import Protocol
 
 from ..interfaces.base import InterfaceError
 
-# ── Addressing [JAZDW] PROVISIONAL ────────────────────────────────────────────
-BROADCAST_ID = 0x200              # channel setup requests go here
-SETUP_RESPONSE_BASE = 0x200       # the ECU answers on BROADCAST_ID + its logical address
-LOGICAL_ADDRESS_ENGINE = 0x01     # engine control unit
-TESTER_LOGICAL_ADDRESS = 0x00     # byte 0 of the ECU's setup response in the example
-APP_TYPE_KWP = 0x01               # "seems to always be 0x01 (maybe only for KWP)"
-PREFERRED_ECU_TX_ID = 0x300       # the ID we ask the ECU to transmit on (0x300..0x310 suggested)
+# ── Addressing ────────────────────────────────────────────────────────────────
+BROADCAST_ID = 0x200              # [CERB] channel setup requests go here
+SETUP_RESPONSE_BASE = 0x200       # [CERB] the ECU answers on BROADCAST_ID + its logical address
+LOGICAL_ADDRESS_ENGINE = 0x01     # [JAZDW] engine control unit — PROVISIONAL for MED9.1
+TESTER_LOGICAL_ADDRESS = 0x00     # [JAZDW] byte 0 of the ECU's setup response in the example
+APP_TYPE_KWP = 0x01               # [CERB] application type byte of the setup request
+PREFERRED_ECU_TX_ID = 0x300       # [CERB] 0x300 | (dest & 0x0F) is what the dealer tool chooses
 
 CAN_ID_INVALID_FLAG = 0x10        # [FMT] bit 4 of the ID high byte: ID not valid
 CAN_ID_MAX = 0x7FF                # 11-bit identifiers
@@ -77,7 +108,8 @@ MAX_PAYLOAD = 0xFFFF
 
 
 class Opcode(IntEnum):
-    """Control opcodes (whole first byte) [JAZDW]."""
+    """Control opcodes (whole first byte).  C0/D0/A0/A1/A3/A8 [CERB]; D6..D8
+    and A4 [JAZDW] PROVISIONAL."""
     SETUP_REQUEST       = 0xC0
     SETUP_POSITIVE      = 0xD0
     SETUP_NEGATIVE_6    = 0xD6
@@ -91,7 +123,8 @@ class Opcode(IntEnum):
 
 
 class DataOp(IntEnum):
-    """High nibble of a data or acknowledgement frame [JAZDW] [FMT]."""
+    """High nibble of a data or acknowledgement frame.  1, 2 and B [CERB]
+    (0 and 1 both acknowledged there); 0, 3 and 9 [JAZDW] PROVISIONAL."""
     ACK_MORE        = 0x0   # waiting for ACK, more frames follow (end of a block)
     ACK_LAST        = 0x1   # waiting for ACK, last frame of the message
     NOACK_MORE      = 0x2   # not waiting for ACK, more frames follow
@@ -103,22 +136,25 @@ class DataOp(IntEnum):
 DATA_OPS = (DataOp.ACK_MORE, DataOp.ACK_LAST, DataOp.NOACK_MORE, DataOp.NOACK_LAST)
 ACK_OPS = (DataOp.ACK_READY, DataOp.ACK_NOT_READY)
 
-# ── Channel parameters [JAZDW] PROVISIONAL ────────────────────────────────────
-# Conventional tester request A0 0F 8A FF 32 FF: block size 15, T1 = 100 ms
-# (0x8A: unit 10 ms x 10), T2 unused (0xFF), T3 = 5 ms (0x32: unit 0.1 ms x
-# 50), T4 unused (0xFF).  T1 must exceed 4 x T3.
+# ── Channel parameters ────────────────────────────────────────────────────────
+# Tester request A0 0F 8A FF 00 FF, the dealer tool's frame [CERB].  Byte
+# meanings [JAZDW] PROVISIONAL: block size 15, T1 = 100 ms (0x8A: unit 10 ms x
+# 10), T2 unused (0xFF), T3 = 0 (no minimum inter-frame gap), T4 unused.
 DEFAULT_BLOCK_SIZE = 0x0F
 DEFAULT_T1_MS = 100.0
-DEFAULT_T3_MS = 5.0
+DEFAULT_T3_MS = 0.0
 UNUSED_TIME = 0xFF
 TIME_UNITS_MS = (0.1, 1.0, 10.0, 100.0)   # top two bits of a timing byte
 PARAMS_LENGTH = 6
 
-# ── Tester-side policy (this module's choices; PROVISIONAL as to ECU tolerance) ─
-SETUP_TIMEOUT_MS = 1000
-RESPONSE_TIMEOUT_MS = 2000
-KEEPALIVE_INTERVAL_S = 1.0        # send A3 when the channel has been idle this long
-ACK_NOT_READY_RETRIES = 20
+# ── Timing policy ─────────────────────────────────────────────────────────────
+SETUP_TIMEOUT_MS = 600            # [CERB] wait for D0
+PARAMS_TIMEOUT_MS = 400           # [CERB] wait for A1 after A0; not fatal if missed
+ACK_TIMEOUT_MS = 300              # [CERB] wait for B<seq> after an ACK-expected PDU
+RESPONSE_TIMEOUT_MS = 6000        # [CERB] per-frame response window (UDS_TIMEOUT_MS)
+KEEPALIVE_INTERVAL_S = 0.9        # [CERB] A3 every 900 ms of idle; the channel dies at ~1 s
+DISCONNECT_SETTLE_S = 0.06        # [CERB] 60 ms after A8 before the next channel setup
+ACK_NOT_READY_RETRIES = 20        # ours
 
 
 class TP20Error(Exception):
@@ -159,9 +195,12 @@ def decode_can_id(lo: int, hi: int) -> int | None:
 
 
 def encode_time(ms: float) -> int:
-    """Timing byte: pick the smallest unit whose 6-bit count fits ``ms``."""
-    if ms <= 0:
-        raise ValueError("time must be positive")
+    """Timing byte: pick the smallest unit whose 6-bit count fits ``ms``;
+    0 encodes as 0x00 (the dealer tool's T3 [CERB])."""
+    if ms < 0:
+        raise ValueError("time must not be negative")
+    if ms == 0:
+        return 0x00
     for units, step in enumerate(TIME_UNITS_MS):
         count = round(ms / step)
         if count <= 0x3F:
@@ -214,7 +253,7 @@ def parse_setup_response(data: bytes) -> ChannelIds:
 
 def build_params(opcode: int = Opcode.PARAMS_REQUEST, block_size: int = DEFAULT_BLOCK_SIZE,
                  t1_ms: float = DEFAULT_T1_MS, t3_ms: float = DEFAULT_T3_MS) -> bytes:
-    """``A0|A1 BS T1 T2 T3 T4`` with T2 and T4 unused [JAZDW]."""
+    """``A0|A1 BS T1 T2 T3 T4`` with T2 and T4 unused [CERB] [JAZDW]."""
     if not 1 <= block_size <= 0xFF:
         raise ValueError("block size must be 1..255")
     return bytes([opcode, block_size, encode_time(t1_ms), UNUSED_TIME, encode_time(t3_ms), UNUSED_TIME])
@@ -401,8 +440,15 @@ class TP20Channel:
         self.tx_seq = self.rx_seq = 0
         await self.bus.can_set_rx_ids((self.ids.tester_rx,))
         await self._send(self.ids.tester_tx, self._our_params(Opcode.PARAMS_REQUEST))
-        reply = await self._recv_control(Opcode.PARAMS_RESPONSE, RESPONSE_TIMEOUT_MS)
-        self.ecu_params = parse_params(reply)
+        try:
+            reply = await self._recv_control(Opcode.PARAMS_RESPONSE, PARAMS_TIMEOUT_MS)
+        except TP20Error as e:
+            if self.ids is None:
+                raise
+            self.ecu_params = None          # [CERB] a missed A1 is not fatal
+            self.stats["params_missed"] = str(e)
+        else:
+            self.ecu_params = parse_params(reply)
         return self.ids
 
     async def _recv_control(self, opcode: int, timeout_ms: int) -> bytes:
@@ -432,7 +478,9 @@ class TP20Channel:
         return self.ecu_params
 
     async def disconnect(self) -> None:
-        """A8; the ECU should answer with its own A8.  Tolerates silence."""
+        """A8; the ECU should answer with its own A8.  Tolerates silence, then
+        settles 60 ms so a following channel setup does not meet the old
+        channel still being torn down [CERB d630c4c]."""
         if self.ids is None:
             return
         try:
@@ -443,6 +491,7 @@ class TP20Channel:
                 pass
         finally:
             self.ids = None
+            await self._sleep(DISCONNECT_SETTLE_S)
 
     def _require_connected(self) -> None:
         if self.ids is None:
@@ -451,13 +500,14 @@ class TP20Channel:
     # ── data transfer ─────────────────────────────────────────────────────
 
     async def _wait_ack(self, expected_next_seq: int) -> None:
-        """Wait T1 for ``B<n>``; ``9<n>`` (not ready) makes us wait again."""
-        timeout = int(self.t1_ms)
+        """Wait ``ACK_TIMEOUT_MS`` [CERB] (at least T1) for ``B<n>``; ``9<n>``
+        (not ready) makes us wait again."""
+        timeout = max(ACK_TIMEOUT_MS, int(self.t1_ms))
         for _ in range(ACK_NOT_READY_RETRIES):
             try:
                 data = await self._recv_from_ecu(timeout)
             except TP20Error as e:
-                raise TP20Error(f"TP 2.0: acknowledgement lost (no ACK within T1 = {self.t1_ms} ms)") from e
+                raise TP20Error(f"TP 2.0: acknowledgement lost (no ACK within {timeout} ms)") from e
             op, seq = frame_op(data), frame_seq(data)
             if op in DATA_OPS:
                 raise TP20Error(f"TP 2.0: ECU sent data while we waited for an ACK: {data.hex()}")
@@ -467,7 +517,7 @@ class TP20Channel:
                 raise TP20Error(f"TP 2.0: ACK for sequence {seq}, expected {expected_next_seq}")
             if op == DataOp.ACK_READY:
                 return
-            await self._sleep(self.t3_ms / 1000.0)
+            await self._sleep(max(self.t3_ms, 1.0) / 1000.0)
         raise TP20Error("TP 2.0: ECU kept answering 'not ready'")
 
     async def send_message(self, payload: bytes) -> None:
@@ -487,10 +537,8 @@ class TP20Channel:
         """Receive one KWP payload, acknowledging blocks as the ECU asks."""
         self._require_connected()
         rx = Reassembler(self.rx_seq)
-        first = True
         while not rx.complete:
-            data = await self._recv_from_ecu(timeout_ms if first else int(self.t1_ms * 4))
-            first = False
+            data = await self._recv_from_ecu(timeout_ms)   # [CERB] window restarts per frame
             if frame_op(data) not in DATA_OPS:
                 continue          # a stray ACK or unknown control frame
             wants_ack = rx.feed(data)

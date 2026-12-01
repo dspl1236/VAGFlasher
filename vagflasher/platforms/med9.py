@@ -66,7 +66,9 @@ IDENT_BLOCK_OFFSET = 0x1D14CE   # 3C0907115F only; other images differ
 # ReadMemoryByAddress 0x23 [ISO 14230-3 §6.7]: 3-byte memoryAddress, 1-byte
 # memorySize.  0x5FFFFF fits 24 bits, so the service can address the whole
 # window.  The chunk size is a tester choice (PROVISIONAL as to what the ECU
-# accepts; smaller is safer with an unknown TP 2.0 receive buffer).
+# accepts; smaller is safer with an unknown TP 2.0 receive buffer).  It also
+# stays under CerberusCAN's 1024-byte TP 2.0 response buffer should a
+# Cerberus interface be added later (CerberusCAN src/main.cpp, TP20 command handler).
 READ_CHUNK = 0x80
 READ_SERVICE_PROVISIONAL = (
     "MED9.1 read path is PROVISIONAL: the read service (0x23 readMemoryByAddress), "
