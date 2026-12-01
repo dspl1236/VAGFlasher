@@ -14,11 +14,17 @@ VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 | ECU | Engine | Bus | Status |
 |-----|--------|-----|--------|
-| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000, J2534 only | **New** — bench-test it first, see [ME7 notes](#me7-notes) |
-| ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP | Sequence in place; **security access PROVISIONAL** (needs the SA2 bytecode interpreter), see [ME17 notes](#me17-notes) |
+| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000: J2534, or CerberusCAN K-line head (PROVISIONAL) | **New** — bench-test it first, see [ME7 notes](#me7-notes) |
+| ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP: FunkBridge, J2534, CerberusCAN | Sequence in place; **security access PROVISIONAL** (needs the SA2 bytecode interpreter), see [ME17 notes](#me17-notes) |
 | ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | same as ME17.5 |
 | EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | CAN / ISO-TP | planned |
-| MED9.1 | 2.0 TFSI (Golf V / A3 8P / Passat B6), VR6 3.2/3.6, Cayenne 4.5 (MPC5xx, 2 MB) | KWP2000 over VW TP 2.0 (CAN), J2534 only | **Read-only, PROVISIONAL, bench run pending** — `identify`, `read --dry-run`; flash refused, see [MED9.1 notes](#med91-notes) |
+| MED9.1 | 2.0 TFSI (Golf V / A3 8P / Passat B6), VR6 3.2/3.6, Cayenne 4.5 (MPC5xx, 2 MB) | KWP2000 over VW TP 2.0 (CAN): J2534 (TP 2.0 in software) or CerberusCAN (TP 2.0 on the board) | **Read-only, PROVISIONAL, bench run pending** — `identify`, `read --dry-run`; flash refused, see [MED9.1 notes](#med91-notes) |
+
+| Interface | `--interface` | Bus | ME7 (K-line) | ME17 (ISO-TP) | MED9.1 (TP 2.0) | Notes |
+|-----------|---------------|-----|--------------|---------------|-----------------|-------|
+| J2534 PassThru cable | `j2534` | K-line, CAN | yes | yes | yes (raw CAN, TP 2.0 in software) | 32-bit Python; Windows |
+| FunkBridge (ESP32, WebSocket) | `funkbridge` | CAN / ISO-TP only | refused | yes | refused (no raw-frame mode) | any Python |
+| [CerberusCAN / Orthrus](#cerberuscan) (Teensy 4.x, USB serial) | `cerberus` | 2x CAN + K-line | PROVISIONAL (K-line head bench-untested) | yes (ISO-TP on the board) | yes (TP 2.0 on the board) | any Python; `--port auto` |
 
 ## Quick start
 
@@ -70,6 +76,12 @@ vagflasher read  --ecu me17 --interface j2534 --output stock.bin
 # MED9.1 (KWP2000 over TP 2.0, read-only, PROVISIONAL): identify, and the read plan
 vagflasher identify --ecu med9 --interface j2534
 vagflasher read --ecu med9 --interface j2534 --dry-run --output stock.bin
+
+# CerberusCAN board (auto-detected on USB; --port COMx to pin it, --cerberus-bus 2 for the second head)
+vagflasher devices  --interface cerberus
+vagflasher flash    --ecu me17 --interface cerberus tuned.bin
+vagflasher identify --ecu med9 --interface cerberus
+vagflasher identify --ecu me7  --interface cerberus          # K-line head: PROVISIONAL, bench ECU only
 ```
 
 [MESevenTool](https://github.com/dspl1236/MeSevenTool)'s **Save and Flash**
@@ -196,9 +208,60 @@ Note on the dumps: the folder called "115G" holds images that identify as
 no `1K0907115G` string exists in them. The "115al" and "019cm" dumps are
 MED17.1 and EDC17, not MED9.1.
 
+## CerberusCAN
+
+[CerberusCAN](https://github.com/dspl1236/CerberusCAN) (MIT) is a Teensy 4.1
+tri-head VCI (two CAN heads and a K-line head); the Teensy 4.0 build is
+called Orthrus. VAGFlasher drives it through its ASCII command port
+(`--interface cerberus`, `vagflasher/interfaces/cerberus.py`, firmware
+0.9.25 / commit d630c4c read on 2026-12-01). The board frames the bus
+protocols itself, so one request/response line per service call:
+
+| `--ecu` | Mode | Board command | Reply | Board limits |
+|---------|------|---------------|-------|--------------|
+| me17 | `uds` | `UDS:<bus>:<TX>:<RX>:<hex>` | `OK:<payload>` (a negative response comes back as `OK:7F..`, 0x78 pending handled on the board) | request 520 B, response 4096 B, 6000 ms per frame |
+| med9 | `tp20` | `TP20:<bus>:<dest>:<hex>` (dest `01` engine, PROVISIONAL for MED9.1), `TP20:CLOSE` on exit | `OK:<KWP payload>`; `ERR:tp20-connect` / `ERR:tp20-send` / `ERR:tp20-timeout` raise distinct errors | request 520 B, response 1024 B, channel kept open with a firmware keep-alive |
+| me7 | `kline` | `KWP:baud:10400`, `KWP:fast:<tgt>` (wake-up pattern only) then StartCommunication and every request as `KWP:raw:<ISO 14230 frame>` built by `protocols/kwp2000.py`; `KWP:raw:` with no bytes listens for a late 7F xx 78 answer | `OK:<frame bytes>` / `OK:(no response)` | 264 B frames, **500 ms** reply window fixed in the firmware |
+
+**What is verified.** The board's UDS and TP 2.0 paths ran on a live car
+(958.2 Cayenne comfort modules, CerberusCAN commits f8a8c0c / d630c4c); the
+ME17 and MED9.1 modes here reuse exactly those commands, and the MED9.1
+destination 0x01 stays PROVISIONAL as before. **The K-line head is
+bench-untested in the firmware itself** (its own words; the TJA1021
+transceiver is not fitted yet), so `--ecu me7 --interface cerberus` is
+PROVISIONAL end to end. Known K-line caveats, from the firmware source, not
+from a bench run:
+
+- The firmware waits 500 ms for the first reply byte and the host cannot
+  extend that. ME7 answers within P2 or sends 7F xx 78 first, so the flash
+  steps should fit; a step whose first byte arrives later is reported as
+  "no K-line reply within the board's 500 ms window".
+- `KWP:<hex>` (the board's own framing, `--interface cerberus` with
+  `kline_framing="firmware"` in code) assumes the ECU replies with a 4-byte
+  header and reads the length from byte 3; a reply with the length in the
+  format byte (`83 F1 01 C1 EF 8F`) loses its first payload byte. The
+  default therefore frames on the host (`KWP:raw`) and parses any header
+  form, the same code path the J2534 interface uses.
+- Fast init: the board waits 300 ms after the 25 ms / 25 ms wake-up pattern
+  and the host's StartCommunication follows a USB round trip later; ISO
+  14230-2 has it follow directly. 5-baud init: the board does not send the
+  inverted key byte 2 (W4), so `--init slow` is incomplete.
+- Frames over 264 bytes are refused before sending; the largest ME7
+  TransferData block (255-byte payload) fits.
+
+**Two COM ports.** The board enumerates as a PJRC dual-serial device (VID
+`16C0`, PID `048B`): the first port is the command port, the second is an
+always-transparent K-line "KKL cable" for other tools. `--port auto` lists
+the ports, groups the pair by USB serial number and probes each with `INFO`
+until one answers `CERBERUS:...`; `vagflasher devices --interface cerberus`
+shows the candidates. While another program holds the second port open, the
+board answers `ERR:kline-busy` and the ME7 mode says so. Needs `pyserial`
+(installed with the package).
+
 ## Hardware
 
 - **Any J2534 PassThru device** (Tactrix OpenPort 2.0, other cables that ship a PassThru DLL) — use `--interface j2534`. VCDS/HEX interfaces are not J2534 devices and cannot be used.
+- **[CerberusCAN / Orthrus](https://github.com/dspl1236/CerberusCAN)** — Teensy 4.x tri-head VCI over USB serial; `--interface cerberus` for ME17 (UDS), MED9.1 (TP 2.0) and, PROVISIONALLY, ME7 (K-line head, not yet bench-tested). See [CerberusCAN](#cerberuscan).
 - **[FunkBridge OBD dongle](https://github.com/dspl1236/esp32-isotp-ble-bridge-c7vag)** — ESP32-based wireless OBD bridge for CAN ECUs (ME17 and friends; not ME7).
   Flash the firmware with [FunkFlash-ESP](https://github.com/dspl1236/FunkFlash-ESP).
   Works wirelessly from phone or laptop, no drivers required.
@@ -210,7 +273,7 @@ TriCoreTool / MED9Tool / MESevenTool   ←  ROM editors, produce .bin
              ↓ verified .bin
           VAGFlasher                   ←  this tool, puts it in the car
              ↓ CAN bus / K-line
-    FunkBridge / J2534 cable           ←  hardware layer
+    FunkBridge / J2534 cable / CerberusCAN   ←  hardware layer
 ```
 
 ## Architecture
@@ -225,6 +288,7 @@ vagflasher/
 ├── interfaces/
 │   ├── funkbridge.py   ESP32 WebSocket interface (CAN / ISO-TP)
 │   ├── j2534.py        J2534 PassThru DLL: ISO15765 (CAN), ISO14230 (K-line), raw CAN
+│   ├── cerberus.py     CerberusCAN board over USB serial: UDS / TP 2.0 on the board, K-line head
 │   └── tp20.py         KWP2000 over a TP 2.0 channel on a raw CAN interface
 └── platforms/
     ├── me17.py         ME17.5 / EDC17 flash sequence
@@ -241,9 +305,10 @@ pytest
 ```
 
 The tests run without hardware: a scripted fake K-line ECU plays back
-positive, negative, pending and link-drop replies, and a scripted fake TP 2.0
+positive, negative, pending and link-drop replies, a scripted fake TP 2.0
 ECU on a fake CAN bus plays channel setup, sequence numbers, acknowledgements,
-keep-alive and lost-ACK cases.
+keep-alive and lost-ACK cases, and a scripted fake CerberusCAN serial port
+answers the board's command lines (no COM port is ever opened).
 
 ## License
 
