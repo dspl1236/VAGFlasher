@@ -5,7 +5,7 @@ Wraps any PassThru DLL via ctypes.  Works with Tactrix OpenPort 2.0 and any
 other device that ships a J2534 PassThru DLL.  VCDS/HEX interfaces are not
 J2534 devices and cannot be used.
 
-Two protocols are supported, selected with ``protocol=``:
+Three protocols are supported, selected with ``protocol=``:
 
   * ``"iso15765"`` — CAN with ISO-TP done by the device (ME17 / MED9 / EDC17).
     The device segments and reassembles; we set a FLOW_CONTROL_FILTER for our
@@ -14,6 +14,11 @@ Two protocols are supported, selected with ``protocol=``:
     device does fast init (FAST_INIT ioctl) or 5-baud init (FIVE_BAUD_INIT),
     adds/strips the ISO 14230 checksum, and enforces P1-P4 timing.  We build
     the ISO 14230-2 header ourselves (``protocols/kwp2000.py``).
+  * ``"can"`` — raw CAN frames, 500 kbit/s, 11-bit IDs, for transports the
+    device does not know: VW TP 2.0 (Bosch MED9.1, ``protocols/tp20.py``).
+    Frames are exchanged as (CAN ID, up to 8 data bytes) through
+    ``can_send`` / ``can_recv``; ``can_set_rx_ids`` installs one PASS_FILTER
+    per identifier.  ``transact`` is not available on a raw channel.
 
 Constants are from SAE J2534-1 v04.04 as published in these public headers,
 read 2026-11-30:
@@ -56,7 +61,8 @@ CAN       = 5
 ISO15765  = 6
 
 PROTOCOL_IDS = {"iso14230": ISO14230, "kwp2000": ISO14230, "kline": ISO14230,
-                "iso15765": ISO15765, "isotp": ISO15765, "can": ISO15765}
+                "iso15765": ISO15765, "isotp": ISO15765, "can": CAN, "rawcan": CAN}
+PROTOCOL_NAMES = {ISO14230: "iso14230", ISO15765: "iso15765", CAN: "can"}
 
 # ── Connect flags [QT] ────────────────────────────────────────────────────────
 CAN_29BIT_ID        = 1 << 8
@@ -145,6 +151,9 @@ DEFAULT_CAN_BAUD   = 500000
 DEFAULT_KLINE_BAUD = 10400   # ISO 14230-4 §4.1 default K-line rate
 
 PASSTHRU_MSG_DATA_SIZE = 4128   # [QT] Message::maxSize
+CAN_ID_BYTES = 4                # [QX] CAN and ISO15765 messages start with the 4-byte big-endian ID
+CAN_MAX_DATA = 8
+CAN_11BIT_MASK = 0x7FF
 
 
 # J2534 is a Windows API: its ``unsigned long`` is 32 bits on every Windows
@@ -247,9 +256,9 @@ class J2534Interface(BaseInterface):
     ):
         proto = protocol.lower()
         if proto not in PROTOCOL_IDS:
-            raise InterfaceError(f"J2534: unknown protocol {protocol!r}; use iso14230 or iso15765")
-        self.protocol_name = "iso14230" if PROTOCOL_IDS[proto] == ISO14230 else "iso15765"
+            raise InterfaceError(f"J2534: unknown protocol {protocol!r}; use iso14230, iso15765 or can")
         self.protocol_id = PROTOCOL_IDS[proto]
+        self.protocol_name = PROTOCOL_NAMES[self.protocol_id]
         self.dll_path = str(dll_path) if dll_path else self._discover_dll()
         self.tx_id = tx_id
         self.rx_id = rx_id
@@ -267,10 +276,15 @@ class J2534Interface(BaseInterface):
         self._device_id: int = 0
         self._channel_id: int = 0
         self._filter_id: int = 0
+        self._can_filter_ids: list[int] = []
 
     @property
     def is_kline(self) -> bool:
         return self.protocol_id == ISO14230
+
+    @property
+    def is_raw_can(self) -> bool:
+        return self.protocol_id == CAN
 
     # ── Registry discovery ──────────────────────────────────────────────────
 
@@ -370,6 +384,8 @@ class J2534Interface(BaseInterface):
             self._channel_id = chan_id.value
             if self.is_kline:
                 self._setup_kline()
+            elif self.is_raw_can:
+                pass          # filters are installed by can_set_rx_ids() once the IDs are known
             else:
                 self._setup_isotp_filter()
         except InterfaceError:
@@ -382,6 +398,9 @@ class J2534Interface(BaseInterface):
             if self._filter_id:
                 dll.PassThruStopMsgFilter(self._channel_id, self._filter_id)
                 self._filter_id = 0
+            for fid in self._can_filter_ids:
+                dll.PassThruStopMsgFilter(self._channel_id, fid)
+            self._can_filter_ids = []
             dll.PassThruDisconnect(self._channel_id)
             self._channel_id = 0
         if dll and self._device_id:
@@ -447,6 +466,66 @@ class J2534Interface(BaseInterface):
             self.fast_init()
         elif self.init == "slow":
             self.five_baud_init()
+
+    # ── Raw CAN (TP 2.0) ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _can_frame(can_id: int, data: bytes) -> bytes:
+        """J2534 CAN message: 4-byte big-endian ID then the data bytes [QX]."""
+        if not 0 <= can_id <= CAN_11BIT_MASK:
+            raise InterfaceError(f"J2534: CAN ID 0x{can_id:X} is not an 11-bit identifier")
+        if len(data) > CAN_MAX_DATA:
+            raise InterfaceError(f"J2534: CAN frame data too long ({len(data)} bytes)")
+        return can_id.to_bytes(CAN_ID_BYTES, "big") + bytes(data)
+
+    @staticmethod
+    def _can_unframe(msg: bytes) -> tuple[int, bytes]:
+        if len(msg) < CAN_ID_BYTES:
+            raise InterfaceError(f"J2534: CAN message shorter than its ID: {msg.hex()}")
+        return int.from_bytes(msg[:CAN_ID_BYTES], "big") & CAN_11BIT_MASK, bytes(msg[CAN_ID_BYTES:])
+
+    def _require_raw_can(self) -> None:
+        if not self.is_raw_can:
+            raise InterfaceError("J2534: raw CAN frames need protocol='can'")
+        if not self._dll:
+            raise InterfaceError("J2534: not connected")
+
+    def _set_can_filters(self, ids: tuple[int, ...]) -> None:
+        """Replace the pass filters: one PASS_FILTER per ID, mask 00 00 07 FF
+        on the 4-byte ID, pattern = the ID [QX pt_start_msgfilt]."""
+        for fid in self._can_filter_ids:
+            self._dll.PassThruStopMsgFilter(self._channel_id, fid)
+        self._can_filter_ids = []
+        for can_id in ids:
+            fid = self._start_filter(PASS_FILTER, CAN_11BIT_MASK.to_bytes(CAN_ID_BYTES, "big"),
+                                     (can_id & CAN_11BIT_MASK).to_bytes(CAN_ID_BYTES, "big"), None)
+            self._can_filter_ids.append(fid)
+        self.clear_rx()
+
+    async def can_set_rx_ids(self, ids: tuple[int, ...]) -> None:
+        self._require_raw_can()
+        await asyncio.to_thread(self._set_can_filters, tuple(ids))
+
+    async def can_send(self, can_id: int, data: bytes) -> None:
+        self._require_raw_can()
+        frame = self._can_frame(can_id, data)
+        await asyncio.to_thread(self._write, frame, 1000)
+
+    def _read_can_frame(self, timeout_ms: int) -> tuple[int, bytes]:
+        import time
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while True:
+            remaining = int(max(1, (deadline - time.monotonic()) * 1000))
+            msg = self._read_one(remaining)
+            if msg is None:
+                raise InterfaceError(f"J2534: no CAN frame within {timeout_ms} ms")
+            if msg.RxStatus & (RX_TX_INDICATION | RX_TX_MSG_TYPE):
+                continue
+            return self._can_unframe(msg.payload())
+
+    async def can_recv(self, timeout_ms: int) -> tuple[int, bytes]:
+        self._require_raw_can()
+        return await asyncio.to_thread(self._read_can_frame, timeout_ms)
 
     # ── K-line initialisation ───────────────────────────────────────────────
 
@@ -600,6 +679,9 @@ class J2534Interface(BaseInterface):
         """Send one service request and return the first response payload."""
         if not self._dll:
             raise InterfaceError("J2534: not connected")
+        if self.is_raw_can:
+            raise InterfaceError("J2534: a raw CAN channel has no request/response service; "
+                                 "wrap it in TP20Interface (vagflasher.interfaces.tp20)")
 
         def _do() -> bytes:
             self.clear_rx()

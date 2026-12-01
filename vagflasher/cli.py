@@ -6,6 +6,8 @@ Usage:
     vagflasher flash    --ecu me7  --interface j2534      tuned.bin
     vagflasher flash    --ecu me17 --interface funkbridge tuned.bin
     vagflasher read     --ecu me7  --interface j2534      --output stock.bin
+    vagflasher identify --ecu med9 --interface j2534                 (TP 2.0, PROVISIONAL)
+    vagflasher read     --ecu med9 --interface j2534 --dry-run --output stock.bin
     vagflasher devices  --interface j2534
 """
 from __future__ import annotations
@@ -37,7 +39,11 @@ def _ecu_family(ecu_name: str) -> str:
 
 
 def _protocol_for(family: str) -> str:
-    return "iso14230" if family == "me7" else "iso15765"
+    if family == "me7":
+        return "iso14230"
+    if family == "med9":
+        return "can"          # raw CAN; VW TP 2.0 is done in software (interfaces/tp20.py)
+    return "iso15765"
 
 
 # ── Interface factory ─────────────────────────────────────────────────────────
@@ -52,15 +58,24 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
                 "FunkBridge is a CAN/ISO-TP bridge; ME7 needs K-line (KWP2000). "
                 "Use --interface j2534 with a PassThru cable (e.g. Tactrix OpenPort 2.0)."
             )
+        if protocol == "can":
+            raise click.ClickException(
+                "FunkBridge carries whole ISO-TP payloads and has no raw CAN frame mode; "
+                "MED9.1 needs VW TP 2.0 on raw CAN. Use --interface j2534 with a PassThru cable."
+            )
         from vagflasher.interfaces.funkbridge import FunkBridgeInterface
         return FunkBridgeInterface(host=host or "funkbridge.local")
     if name in ("j2534", "passthru"):
         from vagflasher.interfaces.base import InterfaceError
         from vagflasher.interfaces.j2534 import J2534Interface
         try:
-            return J2534Interface(dll_path=dll, protocol=protocol, init=init)
+            bus = J2534Interface(dll_path=dll, protocol=protocol, init=init)
         except InterfaceError as e:
             raise click.ClickException(str(e)) from e
+        if protocol == "can":
+            from vagflasher.interfaces.tp20 import TP20Interface
+            return TP20Interface(bus)
+        return bus
     raise click.BadParameter(f"Unknown interface {iface_name!r}. Choose: funkbridge, j2534")
 
 
@@ -76,7 +91,8 @@ def _make_platform(ecu_name: str, iface, bcb_key: str | None = None,
         from vagflasher.platforms.me7 import DEFAULT_LAYOUT, ME7Platform
         variant = "me711" if ecu_name.lower() in ("me711", "me7.1.1") else "me7"
         return ME7Platform(iface, variant=variant, layout=layout or DEFAULT_LAYOUT, force=force)
-    raise NotImplementedError("MED9.1 platform is not implemented (see issue #4).")
+    from vagflasher.platforms.med9 import MED9Platform
+    return MED9Platform(iface)
 
 
 def _run(coro) -> None:
@@ -85,7 +101,8 @@ def _run(coro) -> None:
     except NotImplementedError as e:
         raise click.ClickException(str(e)) from e
     except Exception as e:  # InterfaceError, ME7FlashError, ME17FlashError, SA2Error
-        if type(e).__name__ in ("InterfaceError", "ME7FlashError", "ME17FlashError", "SA2Error"):
+        if type(e).__name__ in ("InterfaceError", "ME7FlashError", "ME17FlashError", "SA2Error",
+                                "MED9Error", "TP20Error"):
             raise click.ClickException(str(e)) from e
         raise
 
@@ -99,7 +116,7 @@ def main():
 
 
 common = [
-    click.option("--ecu",       required=True, help="ECU platform: me17, me7, me711"),
+    click.option("--ecu",       required=True, help="ECU platform: me17, me7, me711, med9 (read-only)"),
     click.option("--interface", required=True, help="Interface: funkbridge, j2534"),
     click.option("--host",      default=None,  help="FunkBridge host (default: funkbridge.local)"),
     click.option("--dll",       default=None,  help="J2534 DLL path (auto-detected if omitted)"),
@@ -119,9 +136,12 @@ def _common(f):
 def identify(ecu, interface, host, dll, init):
     """Connect read-only and print the ECU identification (part number, software, flash status)."""
     family = _ecu_family(ecu)
-    if family != "me7":
-        raise click.ClickException("identify is implemented for --ecu me7 / me711 only.")
+    if family not in ("me7", "med9"):
+        raise click.ClickException("identify is implemented for --ecu me7 / me711 / med9 only.")
     console.print(f"\n[bold]VAGFlasher[/bold] — identify {ecu.upper()} via {interface}")
+    if family == "med9":
+        console.print("  [yellow]MED9.1 support is read-only and PROVISIONAL[/yellow] "
+                      "(KWP2000 over VW TP 2.0, no bench run yet). Bench ECU, never a car.")
     iface = _make_interface(interface, family, host=host, dll=dll, init=init)
 
     async def _go():
@@ -129,6 +149,10 @@ def identify(ecu, interface, host, dll, init):
             kb = getattr(iface, "key_bytes", b"")
             if kb:
                 console.print(f"  K-line up: ECU 0x{iface.ecu_address:02X}, key bytes {kb.hex()}")
+            ids = getattr(iface, "ids", None)
+            if ids:
+                console.print(f"  TP 2.0 channel up: tester TX 0x{ids.tester_tx:03X}, "
+                              f"RX 0x{ids.tester_rx:03X}")
             platform = _make_platform(ecu, iface)
             await platform.identify()
 
@@ -144,8 +168,11 @@ def identify(ecu, interface, host, dll, init):
 @click.option("--dry-run",  is_flag=True,  help="Validate the file and show the plan without connecting")
 def flash(bin_file, ecu, interface, host, dll, init, bcb_key, layout, force, dry_run):
     """Flash a .bin file to the ECU."""
-    data = Path(bin_file).read_bytes()
     family = _ecu_family(ecu)
+    if family == "med9":
+        from vagflasher.platforms.med9 import FLASH_REFUSED
+        raise click.ClickException(FLASH_REFUSED)
+    data = Path(bin_file).read_bytes()
     console.print(f"\n[bold]VAGFlasher[/bold] — flash {Path(bin_file).name} "
                   f"({len(data):,} bytes) → {ecu.upper()} via {interface}")
 
@@ -191,11 +218,16 @@ def flash(bin_file, ecu, interface, host, dll, init, bcb_key, layout, force, dry
 @click.option("--output",  required=True, help="Output .bin path")
 @click.option("--address", default=None,  help="Start address (hex); default per platform")
 @click.option("--size",    default=None,  help="Read size (hex); default per platform")
-def read(ecu, interface, host, dll, init, output, address, size):
+@click.option("--dry-run", is_flag=True,  help="Show the read plan without connecting (MED9: the only mode)")
+def read(ecu, interface, host, dll, init, output, address, size, dry_run):
     """Read ECU flash to a .bin file."""
     family = _ecu_family(ecu)
     if family == "me7":
         from vagflasher.platforms.me7 import FLASH_BASE, FLASH_SIZE
+        addr = int(address, 16) if address else FLASH_BASE
+        sz = int(size, 16) if size else FLASH_SIZE
+    elif family == "med9":
+        from vagflasher.platforms.med9 import FLASH_BASE, FLASH_SIZE
         addr = int(address, 16) if address else FLASH_BASE
         sz = int(size, 16) if size else FLASH_SIZE
     else:
@@ -203,6 +235,23 @@ def read(ecu, interface, host, dll, init, output, address, size):
         sz = int(size, 16) if size else 0x180000
     console.print(f"\n[bold]VAGFlasher[/bold] — read {ecu.upper()} "
                   f"0x{addr:06X}+{sz // 1024}KB → {output}")
+
+    if family == "med9":
+        from vagflasher.platforms.med9 import READ_SERVICE_PROVISIONAL, MED9Error, MED9Platform
+        if not dry_run:
+            raise click.ClickException(READ_SERVICE_PROVISIONAL)
+        console.print("[yellow]Dry run — not connecting to ECU.[/yellow]")
+
+        async def _plan():
+            await MED9Platform(None).read_ecu(addr, sz, dry_run=True)
+        try:
+            asyncio.run(_plan())
+        except MED9Error as e:
+            raise click.ClickException(str(e)) from e
+        return
+    if dry_run:
+        console.print("[yellow]Dry run — not connecting to ECU.[/yellow]")
+        return
 
     iface = _make_interface(interface, family, host=host, dll=dll, init=init)
 
