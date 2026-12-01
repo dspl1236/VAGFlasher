@@ -15,7 +15,15 @@ Status per algorithm (2026-11-30):
                  container's SECURITY section; see ``sa2_vm.py``. The rounds
                  below are a placeholder and will not unlock a real ECU.
   - CodeRobert:  PROVISIONAL — same situation, placeholder constant.
-  - MED91:       claimed from MED9Tool corpus RE; not re-verified here.
+  - MED91:       PROVISIONAL.  The constant 0x5FBD5DBD is present in this
+                 project's own MED9.1 firmware (3C0907115F, see
+                 ``sa2_med91``), which is all the "confirmed against 35
+                 Cayenne variants" claim ever meant.  The rotate-XOR
+                 schedule around it has never been exercised against an ECU.
+  - MED91 read:  PROVISIONAL.  ``med9_read_key`` (key = seed + 0x11170) is a
+                 community claim (KWPBridge README); the constant 0x11170
+                 does sit in the same firmware next to 0x5FBD5DBD, the
+                 routine using it has not been disassembled.
 
 All algorithms take a seed (bytes) and return a key (bytes).
 The caller handles the UDS/KWP SecurityAccess framing.
@@ -87,9 +95,26 @@ def _med9_rol8(val: int, n: int) -> int:
 
 def sa2_med91(seed: bytes) -> bytes:
     """
-    MED9.1 SA2 — 5-round rotate-XOR with 0x5FBD5DBD.
-    Confirmed against all 35 Cayenne 03H906032 variants (MED9Tool v0.1.12).
-    Prefix 6805814a0587 is universal across the 58-variant flashdaten corpus.
+    MED9.1 SA2 (programming level) — 5-round rotate-XOR with 0x5FBD5DBD.
+    PROVISIONAL.
+
+    Provenance, honestly stated:
+      * The constant 0x5FBD5DBD is in this project's own MED9.1 firmware.
+        In the 2 MB 3C0907115F image (``115G-org.FLS``, Golf V / Passat B6
+        2.0 TFSI, Bosch "57/1/MED91/5/4420.01//D9158_N41WE24") it appears
+        big-endian at file offsets 0x5F94, 0x880BC and 0xA4A18; the same
+        three offsets hold it in the Robeh-tuned image of the same ECU.  The
+        earlier docstring's "confirmed against all 35 Cayenne 03H906032
+        variants" meant only this: the constant was found in those files.
+      * 0x5FBD5DBD is also the last word (index 0x3F) of the ME7 key table
+        (``ME7_KEY_TABLE``), and the 0x5F94 occurrence is the end of a
+        six-word run of that table (indices 25, 59, 60, 61, 62, 63 at
+        0x5F80..0x5F97).  The Bosch SecurityAccess family is clearly shared;
+        which words and which schedule MED9.1 uses is not established.
+      * The round structure below (5 rounds, XOR then rotate by i*7) is a
+        reconstruction, not read from the firmware, and no ECU has accepted
+        a key from it.  Treat a refusal (NRC 0x35) as the expected outcome
+        until a bench run says otherwise.
     """
     if len(seed) < 4:
         raise SA2Error(f"MED91: seed must be 4 bytes, got {len(seed)}")
@@ -103,6 +128,49 @@ def sa2_med91(seed: bytes) -> bytes:
         s = _biw_ror32(s, 32 - shift)  # left rotate = right rotate (32-n)
 
     return s.to_bytes(4, 'big')
+
+
+# MED9.1 read-level SecurityAccess (KWP2000 0x27 over TP 2.0).
+# PROVISIONAL.  Source of the formula: community claim, KWPBridge README
+# ("Security access READ: key = (seed + 0x11170) & 0xFFFFFFFF"), itself
+# unsourced.  Firmware check done here (not a confirmation of the routine):
+# in 3C0907115F the big-endian word 0x00011170 sits at 0xA4A1C, immediately
+# after the 0x5FBD5DBD at 0xA4A18, in a literal pool between two PowerPC
+# functions (``... 4E800020 | 5FBD5DBD 00011170 | 9421FFF8 ...``).  The
+# Robeh-tuned image of the same ECU carries 0x00012008 there instead, so the
+# constant is per-image and a tuned ECU may need a different offset; the
+# code that reads the pool has not been disassembled.  Fixture:
+# tests/data/med9_3C0907115F_sa2_pool.bin (file offsets 0xA49F0..0xA4A2F).
+MED9_READ_KEY_OFFSET = 0x11170
+_MED9_SA2_CONSTANT = 0x5FBD5DBD
+_MED9_POOL_FOLLOWER = 0x9421FFF8   # stwu r1,-8(r1): first opcode of the next function
+
+
+def med9_read_key(seed: bytes, offset: int = MED9_READ_KEY_OFFSET) -> bytes:
+    """PROVISIONAL MED9.1 read-level key: ``(seed + offset) & 0xFFFFFFFF``,
+    4-byte big-endian in and out.  See the comment above for provenance."""
+    if len(seed) < 4:
+        raise SA2Error(f"MED9 read: seed must be 4 bytes, got {len(seed)}")
+    s = int.from_bytes(seed[:4], "big")
+    return ((s + offset) & 0xFFFFFFFF).to_bytes(4, "big")
+
+
+def med9_read_key_offset_from_rom(rom: bytes) -> int | None:
+    """Find the read-key offset in a MED9.1 image: the big-endian word that
+    follows 0x5FBD5DBD when the word after that is ``stwu r1,-8(r1)``
+    (0x9421FFF8), i.e. the literal pool seen at 0xA4A18 in 3C0907115F.
+    Returns None when the pattern is absent.  PROVISIONAL: a pattern match on
+    one ECU's firmware, not a disassembly of the key routine."""
+    k = _MED9_SA2_CONSTANT.to_bytes(4, "big")
+    follower = _MED9_POOL_FOLLOWER.to_bytes(4, "big")
+    i = 0
+    while True:
+        i = rom.find(k, i)
+        if i < 0:
+            return None
+        if rom[i + 8:i + 12] == follower:
+            return int.from_bytes(rom[i + 4:i + 8], "big")
+        i += 1
 
 
 # ── ME7.x — C167CR / KWP2000 era ─────────────────────────────────────────────
@@ -176,8 +244,10 @@ def sa2_me7(seed: bytes, key_index: int = ME7_KEY_INDEX, loops: int = ME7_NUM_LO
     return state.to_bytes(4, "big")
 
 
-PROVISIONAL_SA2: frozenset[str] = frozenset({"BiWbBuD101", "CodeRobert"})
-"""Algorithm names whose implementation is an unsourced placeholder."""
+PROVISIONAL_SA2: frozenset[str] = frozenset({"BiWbBuD101", "CodeRobert", "MED91"})
+"""Algorithm names whose implementation has not been accepted by an ECU.
+BiWbBuD101 / CodeRobert are unsourced placeholders; MED91 has its constant in
+our firmware but an untested schedule (see ``sa2_med91``)."""
 
 
 def is_provisional(bcb_key: str) -> bool:

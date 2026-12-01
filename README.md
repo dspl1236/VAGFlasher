@@ -18,7 +18,7 @@ VCDS/HEX interfaces are not J2534 devices and cannot be used.
 | ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP | Sequence in place; **security access PROVISIONAL** (needs the SA2 bytecode interpreter), see [ME17 notes](#me17-notes) |
 | ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | same as ME17.5 |
 | EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | CAN / ISO-TP | planned |
-| MED9.1 | Cayenne / Golf V VR6 4.2 | CAN / ISO-TP | planned (issue #4) |
+| MED9.1 | 2.0 TFSI (Golf V / A3 8P / Passat B6), VR6 3.2/3.6, Cayenne 4.5 (MPC5xx, 2 MB) | KWP2000 over VW TP 2.0 (CAN), J2534 only | **Read-only, PROVISIONAL, bench run pending** — `identify`, `read --dry-run`; flash refused, see [MED9.1 notes](#med91-notes) |
 
 ## Quick start
 
@@ -66,6 +66,10 @@ vagflasher flash --ecu me711 --interface j2534 tuned.bin   # ME7.1.1 variant
 # ME17 via FunkBridge or J2534 (CAN)
 vagflasher flash --ecu me17 --interface funkbridge tuned.bin
 vagflasher read  --ecu me17 --interface j2534 --output stock.bin
+
+# MED9.1 (KWP2000 over TP 2.0, read-only, PROVISIONAL): identify, and the read plan
+vagflasher identify --ecu med9 --interface j2534
+vagflasher read --ecu med9 --interface j2534 --dry-run --output stock.bin
 ```
 
 [MESevenTool](https://github.com/dspl1236/MeSevenTool)'s **Save and Flash**
@@ -148,6 +152,50 @@ TransferExit, CheckMemory) but **cannot unlock a real ECU yet**:
 
 Do not point the ME17 path at a car.
 
+## MED9.1 notes
+
+**Read-only and PROVISIONAL; no bench run yet.** MED9.1 (Bosch, MPC5xx
+PowerPC, 2 MB flash) speaks KWP2000 (ISO 14230-3 services) over **VW TP 2.0
+on CAN**, not UDS over ISO-TP. The earlier status row and the reply on
+issue #4 ("CAN / ISO-TP, reuse ME17 interfaces") were wrong: a J2534
+ISO15765 channel cannot carry TP 2.0, so this path opens a **raw CAN**
+J2534 channel (500 kbit/s, 11-bit IDs) and does TP 2.0 in software
+(`protocols/tp20.py`, `interfaces/tp20.py`). **FunkBridge cannot be used**:
+its WebSocket protocol carries whole ISO-TP payloads framed by the ESP32 and
+has no raw-frame mode in this client; the CLI refuses it for `--ecu med9`.
+
+What works today, against a fake ECU in the tests only:
+
+- `identify --ecu med9`: TP 2.0 channel setup, parameter exchange,
+  ReadEcuIdentification 0x1A for a set of options, disconnect.
+- `read --ecu med9 --dry-run`: prints the ReadMemoryByAddress plan for the
+  2 MB window and sends nothing. **A live read is refused** until the read
+  service has been seen in a capture.
+- `flash --ecu med9`: **refused**, also with `--dry-run`. The erase/program
+  sequence for MED9.1 is not known from any source this project holds and is
+  not guessed; a bench run or a captured known-good flash is needed first.
+
+**Status of each part:**
+
+| Part | Status |
+|------|--------|
+| KWP2000 service payloads (0x1A, 0x27, 0x23, 0x3E), NRCs | Sourced: ISO 14230-3 |
+| TP 2.0 frame format: 4-bit opcode / 4-bit sequence number, 2-byte length prefix, 7 data bytes per frame, ACK carries the next expected sequence number, 12-bit CAN ID with validity flag | Follows from the frame format; exercised by `tests/test_tp20.py` |
+| TP 2.0 framing: setup `dest C0 00 10 rxlo rxhi 01` on 0x200, D0 answer on 0x200 + dest with the ECU's receive ID in bytes 4-5, parameter frame `A0 0F 8A FF 00 FF` / A1, data PDU opcodes 1 (last, ACK) and 2 (more), length only in the first PDU, sequence numbers continuous per direction, `B<seq>` ACKs, A3 keep-alive every 900 ms / A1, A8 close, 600 / 400 / 300 ms waits, 60 ms settle after A8 | **From our own CerberusCAN firmware** (`D:\CerberusCAN src/main.cpp` 655-770 and 1371-1435, commits f8a8c0c / d630c4c): framing taken from a captured dealer-tool session and verified live on a 958.2 Cayenne. Caveat: comfort modules behind the gateway, not an engine ECU |
+| MED9.1-specific TP 2.0 behaviour: destination byte 0x01, whether it answers on 0x201, timing tolerance; opcodes D6-D8 / A4 / 0 / 3 / 9 and the timing-byte encoding | PROVISIONAL: from a community description (jazdw.net/tp20); SAE J2819 not consulted; no MED9.1 capture yet |
+| TP 2.0 tester policy: our receive block size 15, T1 100 ms | This project's choices; PROVISIONAL as to what the ECU tolerates |
+| Flash window 0x400000..0x5FFFFF | **From our own 3C0907115F dump**: absolute pointers to the identification strings (e.g. 0x5D14CE stored at file offset 0xA3E34) |
+| Identification strings and Bosch version string in the image | **From our own dump** (fixtures `tests/data/med9_3C0907115F_*.bin`); which 0x1A option returns which string is PROVISIONAL |
+| SA2 programming-level routine (`sa2_med91`, constant 0x5FBD5DBD) | PROVISIONAL: the constant is in our firmware (0x5F94, 0x880BC, 0xA4A18 in 3C0907115F; it is also ME7 key-table word 0x3F), the 5-round schedule has never been accepted by an ECU |
+| Read-level key `seed + 0x11170` (`med9_read_key`) | PROVISIONAL: community claim (KWPBridge README). The word 0x00011170 sits right after 0x5FBD5DBD at 0xA4A1C in the stock image and is 0x00012008 in the Robeh tune of the same ECU, so it is per-image; the routine has not been disassembled |
+| Read service 0x23 ReadMemoryByAddress, security level 0x01, 128-byte chunks | PROVISIONAL: ISO-defined, but not seen on this ECU; live read refused |
+| Flash write | Not implemented; refused |
+
+Note on the dumps: the folder called "115G" holds images that identify as
+**3C0907115F** (Passat B6 2.0 TFSI, Bosch `57/1/MED91/5/4420.01//D9158_N41WE24`);
+no `1K0907115G` string exists in them. The "115al" and "019cm" dumps are
+MED17.1 and EDC17, not MED9.1.
+
 ## Hardware
 
 - **Any J2534 PassThru device** (Tactrix OpenPort 2.0, other cables that ship a PassThru DLL) — use `--interface j2534`. VCDS/HEX interfaces are not J2534 devices and cannot be used.
@@ -171,14 +219,17 @@ TriCoreTool / MED9Tool / MESevenTool   ←  ROM editors, produce .bin
 vagflasher/
 ├── protocols/
 │   ├── uds.py       UDS (ISO 14229) request/response primitives (CAN ECUs)
-│   ├── kwp2000.py   KWP2000 (ISO 14230) framing, services, VAG routines (ME7)
+│   ├── kwp2000.py   KWP2000 (ISO 14230) framing, services, VAG routines (ME7, MED9)
+│   ├── tp20.py      VW TP 2.0 transport on raw CAN (MED9.1)
 │   └── sa2.py       seed/key algorithms (BiWbBuD101, CodeRobert, MED9, ME7)
 ├── interfaces/
 │   ├── funkbridge.py   ESP32 WebSocket interface (CAN / ISO-TP)
-│   └── j2534.py        J2534 PassThru DLL: ISO15765 (CAN) and ISO14230 (K-line)
+│   ├── j2534.py        J2534 PassThru DLL: ISO15765 (CAN), ISO14230 (K-line), raw CAN
+│   └── tp20.py         KWP2000 over a TP 2.0 channel on a raw CAN interface
 └── platforms/
     ├── me17.py         ME17.5 / EDC17 flash sequence
-    └── me7.py          ME7.x flash sequence
+    ├── me7.py          ME7.x flash sequence
+    └── med9.py         MED9.1 identify / read plan (read-only, PROVISIONAL)
 ```
 
 ## Development
@@ -190,7 +241,9 @@ pytest
 ```
 
 The tests run without hardware: a scripted fake K-line ECU plays back
-positive, negative, pending and link-drop replies.
+positive, negative, pending and link-drop replies, and a scripted fake TP 2.0
+ECU on a fake CAN bus plays channel setup, sequence numbers, acknowledgements,
+keep-alive and lost-ACK cases.
 
 ## License
 
