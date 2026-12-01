@@ -9,6 +9,10 @@ Usage:
     vagflasher identify --ecu med9 --interface j2534                 (TP 2.0, PROVISIONAL)
     vagflasher read     --ecu med9 --interface j2534 --dry-run --output stock.bin
     vagflasher devices  --interface j2534
+    vagflasher flash    --ecu me17 --interface cerberus tuned.bin        (CerberusCAN board, UDS on-device)
+    vagflasher identify --ecu med9 --interface cerberus                  (CerberusCAN TP 2.0 on-device)
+    vagflasher identify --ecu me7  --interface cerberus --port COM7      (CerberusCAN K-line, PROVISIONAL)
+    vagflasher devices  --interface cerberus
 """
 from __future__ import annotations
 
@@ -48,10 +52,28 @@ def _protocol_for(family: str) -> str:
 
 # ── Interface factory ─────────────────────────────────────────────────────────
 
+def _cerberus_mode_for(family: str) -> str:
+    """CerberusCAN head per platform: ME17 UDS over ISO-TP on the board,
+    MED9.1 KWP2000 over TP 2.0 on the board, ME7 KWP2000 on the K-line head."""
+    return {"me17": "uds", "med9": "tp20", "me7": "kline"}[family]
+
+
 def _make_interface(iface_name: str, family: str, host: str | None = None,
-                    dll: str | None = None, init: str = "fast"):
+                    dll: str | None = None, init: str = "fast",
+                    port: str = "auto", cerberus_bus: int = 1):
     name = iface_name.lower()
     protocol = _protocol_for(family)
+    if name in ("cerberus", "cerberuscan", "orthrus"):
+        from vagflasher.interfaces.base import InterfaceError
+        from vagflasher.interfaces.cerberus import CerberusInterface
+        mode = _cerberus_mode_for(family)
+        if mode == "kline":
+            console.print("  [yellow]CerberusCAN K-line head is PROVISIONAL / bench-untested[/yellow] "
+                          "(the firmware says so itself; TJA1021 not fitted yet). Bench ECU, never a car.")
+        try:
+            return CerberusInterface(port=port, mode=mode, bus=cerberus_bus, kline_init=init)
+        except InterfaceError as e:
+            raise click.ClickException(str(e)) from e
     if name in ("funkbridge", "funk", "esp32"):
         if protocol == "iso14230":
             raise click.ClickException(
@@ -76,7 +98,7 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
             from vagflasher.interfaces.tp20 import TP20Interface
             return TP20Interface(bus)
         return bus
-    raise click.BadParameter(f"Unknown interface {iface_name!r}. Choose: funkbridge, j2534")
+    raise click.BadParameter(f"Unknown interface {iface_name!r}. Choose: funkbridge, j2534, cerberus")
 
 
 # ── Platform factory ──────────────────────────────────────────────────────────
@@ -101,8 +123,9 @@ def _run(coro) -> None:
     except NotImplementedError as e:
         raise click.ClickException(str(e)) from e
     except Exception as e:  # InterfaceError, ME7FlashError, ME17FlashError, SA2Error
-        if type(e).__name__ in ("InterfaceError", "ME7FlashError", "ME17FlashError", "SA2Error",
-                                "MED9Error", "TP20Error"):
+        from vagflasher.interfaces.base import InterfaceError
+        if isinstance(e, InterfaceError) or type(e).__name__ in (
+                "ME7FlashError", "ME17FlashError", "SA2Error", "MED9Error", "TP20Error"):
             raise click.ClickException(str(e)) from e
         raise
 
@@ -117,11 +140,15 @@ def main():
 
 common = [
     click.option("--ecu",       required=True, help="ECU platform: me17, me7, me711, med9 (read-only)"),
-    click.option("--interface", required=True, help="Interface: funkbridge, j2534"),
+    click.option("--interface", required=True, help="Interface: funkbridge, j2534, cerberus"),
     click.option("--host",      default=None,  help="FunkBridge host (default: funkbridge.local)"),
     click.option("--dll",       default=None,  help="J2534 DLL path (auto-detected if omitted)"),
     click.option("--init",      default="fast", type=click.Choice(["fast", "slow"]),
                  help="K-line init (ME7): fast init (default) or 5-baud init at 0x11"),
+    click.option("--port",      default="auto",
+                 help="CerberusCAN command COM port (default: auto-detect by USB VID/PID + INFO probe)"),
+    click.option("--cerberus-bus", default=1, type=click.IntRange(1, 2), show_default=True,
+                 help="CerberusCAN CAN head for ME17 / MED9 (1 or 2)"),
 ]
 
 
@@ -133,7 +160,7 @@ def _common(f):
 
 @main.command()
 @_common
-def identify(ecu, interface, host, dll, init):
+def identify(ecu, interface, host, dll, init, port, cerberus_bus):
     """Connect read-only and print the ECU identification (part number, software, flash status)."""
     family = _ecu_family(ecu)
     if family not in ("me7", "med9"):
@@ -142,10 +169,14 @@ def identify(ecu, interface, host, dll, init):
     if family == "med9":
         console.print("  [yellow]MED9.1 support is read-only and PROVISIONAL[/yellow] "
                       "(KWP2000 over VW TP 2.0, no bench run yet). Bench ECU, never a car.")
-    iface = _make_interface(interface, family, host=host, dll=dll, init=init)
+    iface = _make_interface(interface, family, host=host, dll=dll, init=init,
+                            port=port, cerberus_bus=cerberus_bus)
 
     async def _go():
         async with iface:
+            info = getattr(iface, "info", None)
+            if info is not None:
+                console.print(f"  CerberusCAN {info.version} ({info.board} {info.product}) on {iface.device}")
             kb = getattr(iface, "key_bytes", b"")
             if kb:
                 console.print(f"  K-line up: ECU 0x{iface.ecu_address:02X}, key bytes {kb.hex()}")
@@ -166,7 +197,8 @@ def identify(ecu, interface, host, dll, init):
 @click.option("--layout",   default=None,  help="ME7: flash sector layout 29F800BB (default), 29F800BT, 29F800")
 @click.option("--force",    is_flag=True,  help="ME7: flash even if the file's part number differs from the ECU's")
 @click.option("--dry-run",  is_flag=True,  help="Validate the file and show the plan without connecting")
-def flash(bin_file, ecu, interface, host, dll, init, bcb_key, layout, force, dry_run):
+def flash(bin_file, ecu, interface, host, dll, init, port, cerberus_bus, bcb_key, layout, force,
+          dry_run):
     """Flash a .bin file to the ECU."""
     family = _ecu_family(ecu)
     if family == "med9":
@@ -199,7 +231,8 @@ def flash(bin_file, ecu, interface, host, dll, init, bcb_key, layout, force, dry
         console.print("  Validation OK.")
         return
 
-    iface = _make_interface(interface, family, host=host, dll=dll, init=init)
+    iface = _make_interface(interface, family, host=host, dll=dll, init=init,
+                            port=port, cerberus_bus=cerberus_bus)
 
     async def _go():
         async with iface:
@@ -219,7 +252,7 @@ def flash(bin_file, ecu, interface, host, dll, init, bcb_key, layout, force, dry
 @click.option("--address", default=None,  help="Start address (hex); default per platform")
 @click.option("--size",    default=None,  help="Read size (hex); default per platform")
 @click.option("--dry-run", is_flag=True,  help="Show the read plan without connecting (MED9: the only mode)")
-def read(ecu, interface, host, dll, init, output, address, size, dry_run):
+def read(ecu, interface, host, dll, init, port, cerberus_bus, output, address, size, dry_run):
     """Read ECU flash to a .bin file."""
     family = _ecu_family(ecu)
     if family == "me7":
@@ -253,7 +286,8 @@ def read(ecu, interface, host, dll, init, output, address, size, dry_run):
         console.print("[yellow]Dry run — not connecting to ECU.[/yellow]")
         return
 
-    iface = _make_interface(interface, family, host=host, dll=dll, init=init)
+    iface = _make_interface(interface, family, host=host, dll=dll, init=init,
+                            port=port, cerberus_bus=cerberus_bus)
 
     async def _go():
         async with iface:
@@ -288,5 +322,30 @@ def devices(interface, host, dll):
             warn = "  [red](needs 32-bit Python)[/red]" if arch == "x86" and bits == 64 else ""
             t.add_row(d["name"], d["dll"], arch + warn)
         console.print(t)
+    elif interface.lower() in ("cerberus", "cerberuscan", "orthrus"):
+        from vagflasher.interfaces.cerberus import candidate_ports, looks_like_cerberus
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            raise click.ClickException("pyserial is not installed (pip install pyserial)")
+        ports = list(list_ports.comports())
+        t = Table(title="Serial ports (CerberusCAN candidates marked)")
+        t.add_column("Port")
+        t.add_column("VID:PID")
+        t.add_column("Product / description")
+        t.add_column("USB serial")
+        t.add_column("")
+        for p in sorted(ports, key=lambda p: p.device):
+            vidpid = f"{p.vid:04X}:{p.pid:04X}" if p.vid is not None else "-"
+            mark = "[green]Cerberus/Orthrus[/green]" if looks_like_cerberus(p) else ""
+            t.add_row(p.device, vidpid, p.product or p.description or "-", p.serial_number or "-", mark)
+        console.print(t)
+        groups = candidate_ports(ports)
+        if not groups:
+            console.print("No CerberusCAN board found (PJRC VID 16C0 / PID 048B or product Cerberus/Orthrus).")
+            return
+        for g in groups:
+            console.print(f"Board ports {', '.join(g)}: the command port is the one that answers INFO "
+                          "(--port auto probes them; the other is the transparent K-line CDC).")
     else:
         console.print(f"Device discovery not available for interface: {interface}")

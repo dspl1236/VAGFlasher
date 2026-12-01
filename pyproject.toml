@@ -13,6 +13,7 @@ dependencies = [
     "aiohttp>=3.9",
     "rich>=13",
     "click>=8.1",
+    "pyserial>=3.5",
 ]
 
 [project.optional-dependencies]
