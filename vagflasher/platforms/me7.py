@@ -93,6 +93,19 @@ class ME7FlashError(Exception):
     pass
 
 
+class ME7SecurityNotAvailable(ME7FlashError):
+    """requestSeed was refused in the standard session.  Some ECUs only
+    serve SecurityAccess inside the programming kernel: the bench ME7.5
+    06AUNI032BT answers 7F 27 10 in sessions 0x81 and 0x86."""
+
+
+# [VAG] ident 0x9B on ME7.5 is a 46-byte record, not a bare string (bench
+# 2026-12-02, also what KWPBridge parses): part number [0:12], software
+# version [12:16], coding [16:20] and workshop code [20:24] big-endian
+# (PROVISIONAL split, one ECU), two digits [24:26], component name [26:46].
+IDENT_9B_RECORD_LEN = 46
+
+
 @dataclass
 class FlashBlock:
     """One flash sector: absolute ECU address and its data."""
@@ -115,8 +128,38 @@ class ECUIdentity:
     software_version: str = ""
     supplier_software_number: str = ""
     calibration_id: str = ""
+    component: str = ""
+    coding: str = ""
+    wsc: str = ""
+    program_id: str = ""          # ident 0x87 when it is not a part number (bench ME7.5: "P0000 A4.0.2")
     flash_status: FlashStatus | None = None
     raw: dict[int, bytes] = field(default_factory=dict)
+
+    def apply_0x87(self, value: bytes) -> None:
+        """VAG_SPARE_PART_NUMBER — only when it looks like one.  The bench
+        ME7.5 answers ``06 'P0000' 08 'A4.0.2' 00 FF``, a version record."""
+        text = kwp.ident_ascii(value)
+        if PART_NUMBER_RE.fullmatch(text.encode("ascii", "ignore")):
+            self.part_number = text
+        else:
+            # printable runs separated by tag bytes: 06 "P0000" 08 "A4.0.2" 00 FF
+            parts = [m.decode("ascii").strip() for m in re.findall(rb"[ -~]+", value)]
+            self.program_id = " ".join(p for p in parts if p) or text
+
+    def apply_0x9b(self, value: bytes) -> None:
+        """CALIBRATION_IDENTIFIER slot: a bare string on some images, the
+        46-byte record on the ME7.5 (see IDENT_9B_RECORD_LEN)."""
+        if len(value) < IDENT_9B_RECORD_LEN:
+            self.calibration_id = kwp.ident_ascii(value)
+            return
+        pn = kwp.ident_ascii(value[0:12])
+        if not self.part_number and len(pn) >= 9:
+            self.part_number = pn
+        self.software_version = self.software_version or kwp.ident_ascii(value[12:16])
+        self.coding = f"{int.from_bytes(value[16:20], 'big'):05d}"
+        self.wsc = f"{int.from_bytes(value[20:24], 'big'):05d}"
+        self.component = kwp.ident_ascii(value[26:46])
+        self.calibration_id = self.component
 
     @property
     def ram_kernel(self) -> bool:
@@ -134,6 +177,10 @@ class ECUIdentity:
             f"Supplier SW number : {self.supplier_software_number or '-'}",
             f"Calibration id     : {self.calibration_id or '-'}",
         ]
+        if self.program_id:
+            out.append(f"Ident 0x87         : {self.program_id} (not a part number)")
+        if self.coding or self.wsc:
+            out.append(f"Coding / WSC       : {self.coding or '-'} / {self.wsc or '-'} (0x9B record, PROVISIONAL split)")
         if self.flash_status:
             fs = self.flash_status
             out.append(f"Flash status       : consistency=0x{fs.consistency:02X} attempts={fs.attempts} "
@@ -209,6 +256,7 @@ class ME7Platform:
         self.max_block_size = kwp.DEFAULT_MAX_BLOCK_SIZE
         self.security_level = 0x01
         self._unlocked = False
+        self._session = Session.STANDARD
 
     def _log(self, msg: str) -> None:
         self._on_progress(msg)
@@ -258,7 +306,7 @@ class ME7Platform:
             value = resp.data[1:]
             ident.raw[int(opt)] = value
             if opt == IdentOption.VAG_SPARE_PART_NUMBER:
-                ident.part_number = kwp.ident_ascii(value)
+                ident.apply_0x87(value)
             elif opt == IdentOption.VAG_ECU_SOFTWARE_NUMBER:
                 ident.software_number = kwp.ident_ascii(value)
             elif opt == IdentOption.VAG_ECU_SOFTWARE_VERSION:
@@ -266,7 +314,7 @@ class ME7Platform:
             elif opt == IdentOption.SUPPLIER_ECU_SOFTWARE_NUMBER:
                 ident.supplier_software_number = kwp.ident_ascii(value)
             elif opt == IdentOption.CALIBRATION_IDENTIFIER:
-                ident.calibration_id = kwp.ident_ascii(value)
+                ident.apply_0x9b(value)
             elif opt == IdentOption.FLASH_STATUS and len(value) >= 4:
                 ident.flash_status = FlashStatus.parse(value)
         self.identity = ident
@@ -300,6 +348,9 @@ class ME7Platform:
         """SecurityAccess 0x27 with the ME7 key schedule (sa2_me7).
         Aborts before any write when the key is refused."""
         resp = await self._send(kwp.req_security_access_seed(self.security_level))
+        if not resp.ok and not self._unlocked and self._session == Session.STANDARD:
+            raise ME7SecurityNotAvailable(
+                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}")
         self._assert_ok(resp, "SecurityAccess requestSeed")
         if not resp.data or resp.data[0] != self.security_level:
             raise ME7FlashError(f"SecurityAccess: unexpected seed reply {resp.data.hex()}")
@@ -327,11 +378,26 @@ class ME7Platform:
     async def start_programming_session(self) -> None:
         """Standard-session login → 0x10 0x85 <baud> → link check → login again."""
         self._log("Security access (standard session)...")
-        await self.security_access()
+        try:
+            await self.security_access()
+        except ME7SecurityNotAvailable as e:
+            # not every image does the "PreNegotiateSecurity" step; the
+            # bench ME7.5 refuses 0x27 outside the programming kernel
+            self._log(f"{e}; continuing to the programming session")
 
         self._log("Starting programming session (0x85)...")
-        resp = await self._send(kwp.req_start_diagnostic_session(Session.PROGRAMMING, PROGRAMMING_BAUD),
-                                timeout_ms=5000)
+        try:
+            resp = await self._send(kwp.req_start_diagnostic_session(Session.PROGRAMMING, PROGRAMMING_BAUD),
+                                    timeout_ms=5000)
+        except InterfaceError as e:
+            raise ME7FlashError(
+                f"StartDiagnosticSession(programming) got no final answer: {e}. "
+                "The ECU acknowledged with 7F 10 78 (responsePending) and then went quiet, which is what "
+                "the bench ME7.5 06AUNI032BT (Unitronic) does at every baud byte while also refusing "
+                "SecurityAccess in every session: it does not enter programming over KWP2000. Nothing was "
+                "written; the ECU answers a new fast init after about 1.5 s."
+            ) from e
+        self._session = Session.PROGRAMMING
         if not resp.ok:
             if resp.nrc == NRC.CONDITIONS_NOT_CORRECT:
                 raise ME7FlashError("StartDiagnosticSession(programming) refused with NRC 0x22: "

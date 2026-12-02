@@ -272,3 +272,60 @@ class TestSA2ME7:
         from vagflasher.protocols.sa2 import SA2Error
         with pytest.raises(SA2Error):
             sa2_me7(b"\x12\x34")
+
+
+BENCH_87 = bytes.fromhex("06 50 30 30 30 30 08 41 34 2e 30 2e 32 00 ff")
+BENCH_9B = bytes.fromhex(
+    "30 36 41 55 4e 49 30 33 32 42 54 20 30 30 30 31 00 00 1d 56 00 00 00 01"
+    "30 35 31 2e 38 4c 20 52 34 2f 38 37 30 20 20 20 20 20 47 30 39 20")
+
+
+class TestBenchME75:
+    """Bench ME7.5 06AUNI032BT over an FT232R KKL cable, 2026-12-02."""
+
+    @pytest.mark.asyncio
+    async def test_identify_bench_records(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x1A, 0x87]), positive(0x1A, 0x87, *BENCH_87))
+        fake.on(bytes([0x1A, 0x88]), negative(0x1A, 0x12))
+        fake.on(bytes([0x1A, 0x89]), negative(0x1A, 0x12))
+        fake.on(bytes([0x1A, 0x94]), positive(0x1A, 0x94, *b"1000011111"))
+        fake.on(bytes([0x1A, 0x9B]), positive(0x1A, 0x9B, *BENCH_9B))
+        fake.on(bytes([0x1A, 0x9C]), positive(0x1A, 0x9C, 0x00, 0x01, 0x01, 0x00))
+        ident = await ME7Platform(fake).identify()
+        assert ident.part_number == "06AUNI032BT"          # from the 0x9B record
+        assert ident.program_id == "P0000 A4.0.2"          # 0x87 is a version record here
+        assert ident.software_version == "0001"
+        assert ident.coding == "07510" and ident.wsc == "00001"
+        assert ident.component == "1.8L R4/870     G09"
+        assert ident.calibration_id == ident.component
+        assert ident.supplier_software_number == "1000011111"
+        assert any("not a part number" in line for line in ident.lines())
+
+    @pytest.mark.asyncio
+    async def test_security_refused_in_standard_session_continues_to_0x85(self):
+        fake = script_ecu(FakeKLineInterface())
+        # replace the seed rule: refused once (standard session), then a seed in the kernel
+        fake.rules = [r for r in fake.rules if r.request != bytes([0x27, 0x01])]
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x10), positive(0x27, 0x01, *SEED))
+        plat = ME7Platform(fake)
+        await plat.identify()
+        await plat.start_programming_session()
+        sids = [r[0] for r in fake.log]
+        i85 = next(i for i, r in enumerate(fake.log) if r[:2] == bytes([0x10, 0x85]))
+        assert sids[i85 - 1] == 0x27                        # one refused seed request before 0x85
+        assert fake.log[i85 + 2] == bytes([0x27, 0x01])     # seed again in the kernel
+        assert fake.log[i85 + 3][:2] == bytes([0x27, 0x02])
+        assert plat._unlocked
+
+    @pytest.mark.asyncio
+    async def test_programming_session_pending_then_silence(self):
+        fake = script_ecu(FakeKLineInterface())
+        fake.rules = [r for r in fake.rules if r.request != bytes([0x10, 0x85])]
+        fake.on(bytes([0x10, 0x85]), [PENDING, PENDING], prefix=True)   # then receive() has nothing
+        plat = ME7Platform(fake)
+        await plat.identify()
+        with pytest.raises(ME7FlashError) as ei:
+            await plat.start_programming_session()
+        assert "no final answer" in str(ei.value) and "Nothing was written" in str(ei.value)
+        assert not any(r[0] in (0x31, 0x34, 0x36) for r in fake.log)

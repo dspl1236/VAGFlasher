@@ -14,7 +14,7 @@ VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 | ECU | Engine | Bus | Status |
 |-----|--------|-----|--------|
-| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000: J2534, or CerberusCAN K-line head (PROVISIONAL) | **New** — bench-test it first, see [ME7 notes](#me7-notes) |
+| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000: dumb KKL cable (`kkl`), J2534, or CerberusCAN K-line head (PROVISIONAL) | **`identify` bench-verified 2026-12-02** (ME7.5 over an FT232R KKL cable); the programming session was not reached on that ECU, so flash/read stay untested, see [ME7 notes](#me7-notes) |
 | ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP: FunkBridge, J2534, CerberusCAN | Sequence in place; **security access PROVISIONAL** (needs the SA2 bytecode interpreter), see [ME17 notes](#me17-notes) |
 | ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | same as ME17.5 |
 | EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | CAN / ISO-TP | planned |
@@ -22,6 +22,7 @@ VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 | Interface | `--interface` | Bus | ME7 (K-line) | ME17 (ISO-TP) | MED9.1 (TP 2.0) | Notes |
 |-----------|---------------|-----|--------------|---------------|-----------------|-------|
+| Dumb KKL cable (FTDI FT232R / CH340 USB serial, K-line transceiver) | `kkl` | K-line | yes — **bench-verified** (fast init, ident) | refused | refused | any Python, Linux or Windows; `--port auto` picks the one FTDI/CH340 port; `--init slow` for 5-baud |
 | J2534 PassThru cable | `j2534` | K-line, CAN | yes | yes | yes (raw CAN, TP 2.0 in software) | 32-bit Python; Windows |
 | FunkBridge (ESP32, WebSocket) | `funkbridge` | CAN / ISO-TP only | refused | yes | refused (no raw-frame mode) | any Python |
 | [CerberusCAN / Orthrus](#cerberuscan) (Teensy 4.x, USB serial) | `cerberus` | 2x CAN + K-line | PROVISIONAL (K-line head bench-untested) | yes (ISO-TP on the board) | yes (TP 2.0 on the board) | any Python; `--port auto` |
@@ -92,8 +93,11 @@ loaded ROM; it only hands over a full 1 MB image with valid checksums.
 
 Read this before the first flash.
 
-**Hardware.** K-line (OBD pin 7) through a J2534 cable; the Tactrix OpenPort 2.0
-is the tested class of device. FunkBridge is CAN only and is refused for ME7.
+**Hardware.** K-line (OBD pin 7) through a dumb KKL cable (`--interface kkl`:
+FTDI FT232R or CH340 USB serial with a K-line transceiver, the 15-dollar
+"409.1" cable; the fast init and framing are done in software and this is the
+path that has run on the bench) or a J2534 cable (Tactrix OpenPort 2.0 class).
+FunkBridge is CAN only and is refused for ME7.
 Bench ECU first: power pins 3/21/62 (and pin 121 on ME7.5 121-pin ECUs) from
 switched +12 V, K-line to pin 43 (ME7.5) / per the pinout of your ECU, ground.
 Never a car first.
@@ -129,9 +133,13 @@ engine off, ignition on.
 | Part | Status |
 |------|--------|
 | KWP2000 service IDs, NRCs, framing, TesterPresent/ECUReset parameters | Sourced: ISO 14230-2 / 14230-3 |
-| VAG extensions: session 0x85 with baud byte, erase 0x31 C4 / checksum 0x31 C5 routine layouts, ident options 0x87..0x9C, 6-byte tool code, 0x34 "access granted" byte | PROVISIONAL: publicly documented ECU behaviour, consistent across community flashers, to be confirmed on this project's bench ECU |
+| Fast init, header target 0x10, 3-byte header for StartCommunication then 1-byte header (KB1 EF has HB0), StopCommunication 0x82 on close | **Confirmed on the bench ME7.5** 06AUNI032BT (FT232R KKL, 2026-12-02): `81 10 F1 81 03` → `C1 EF 8F`; headers 0x01 and 0x11 silent; the separate-length-byte form gets `7F 81 11`; `02 10 81 93` → `02 50 81 D3`; `0x20` refused (NRC 0x11), `0x82` → `C2` |
+| Ident options | On that ECU 0x87 is a version record (`P0000` / `A4.0.2`), 0x88/0x89 NRC 0x12, 0x94 `1000011111`, 0x9B the 46-byte record (part number, SW version, coding, WSC, component), 0x9C flash status. Part number is taken from 0x9B when 0x87 is not one; the coding/WSC split is PROVISIONAL (one ECU) |
+| SecurityAccess in the standard session ("PreNegotiateSecurity") | On that ECU refused with NRC 0x10 in sessions 0x81 and 0x86, levels 0x01 and 0x03; the tool logs it and continues to 0x85 instead of stopping |
+| StartDiagnosticSession 0x85 | On that ECU: `7F 10 78` five times then silence, at baud bytes for 10400, 38400 and 124800, nothing at the new rate either; a fresh fast init works ~1.5 s later and the ECU is still its normal firmware. It never entered programming, so everything after this row is **still unverified**. A Unitronic-flashed ECU whose dump had to be taken over KTAG in boot mode is the likely reason; a stock ME7 is needed |
+| VAG extensions: erase 0x31 C4 / checksum 0x31 C5 routine layouts, 6-byte tool code, 0x34 "access granted" byte | PROVISIONAL: publicly documented ECU behaviour, consistent across community flashers, not reached on the bench |
 | ME7 security-access key table | **Confirmed from our own firmware dumps**: the 64-word table is present verbatim in 230 of 233 ME7 images in the corpus (`tools/me7_key_table.py`, fixture `tests/data/me7_key_table.bin`) |
-| ME7 key schedule (table index 0x3F, 5 rounds) | PROVISIONAL: written from a functional description of the ECU's behaviour; a refused key stops the tool before any erase |
+| ME7 key schedule (table index 0x3F, 5 rounds) | PROVISIONAL: written from a functional description of the ECU's behaviour; a refused key stops the tool before any erase. The bench ECU never handed out a seed (see 0x85 above); its flash carries the key table verbatim at the same offset as a stock 06A906032DL image |
 | Sector tables | Sourced: AMD Am29F800B datasheet (BB / BT sector architecture) |
 | J2534 constants and structs | Sourced: Qt `j2534passthru.h`, quantexlab J2534 reference |
 | J2534 ISO14230 checksum done by the DLL | PROVISIONAL (J2534-1 rule, unverified with a capture; `kline_dll_checksum=False` switches to software) |
