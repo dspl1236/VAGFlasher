@@ -230,8 +230,10 @@ def sa2_me7(seed: bytes, key_index: int = ME7_KEY_INDEX, loops: int = ME7_NUM_LO
     regardless and the ECU accepts it.
 
     Implementation written from that functional description; no third-party
-    code.  Table: CONFIRMED from our firmware dumps.  Index and round count:
-    PROVISIONAL until bench-confirmed.
+    code.  Table: CONFIRMED from our firmware dumps.  Index 0x3F and five
+    rounds: CONFIRMED on the bench 2026-12-02 — a stock ME7.5 8E0909518AK
+    accepted the key in the standard session (67 02 34) on every one of
+    eight seed/key exchanges, e.g. seed D0 CC 3C 1A -> key 61 4D C3 90.
     """
     if len(seed) < 4:
         raise SA2Error(f"ME7: seed must be 4 bytes, got {len(seed)}")
