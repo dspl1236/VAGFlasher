@@ -12,6 +12,8 @@ Usage:
     vagflasher flash    --ecu me17 --interface cerberus tuned.bin        (CerberusCAN board, UDS on-device)
     vagflasher identify --ecu med9 --interface cerberus                  (CerberusCAN TP 2.0 on-device)
     vagflasher identify --ecu me7  --interface cerberus --port COM7      (CerberusCAN K-line, PROVISIONAL)
+    vagflasher identify --ecu me7  --interface kkl --port /dev/ttyUSB0   (dumb FTDI/CH340 KKL cable)
+    vagflasher devices  --interface kkl
     vagflasher devices  --interface cerberus
 """
 from __future__ import annotations
@@ -74,6 +76,18 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
             return CerberusInterface(port=port, mode=mode, bus=cerberus_bus, kline_init=init)
         except InterfaceError as e:
             raise click.ClickException(str(e)) from e
+    if name in ("kkl", "kline", "ftdi", "ch340", "serial"):
+        if protocol != "iso14230":
+            raise click.ClickException(
+                "A KKL cable is a K-line (ISO 14230) adapter; it carries ME7 only. "
+                "ME17 needs CAN (FunkBridge, J2534 or CerberusCAN), MED9.1 needs raw CAN (J2534 or CerberusCAN)."
+            )
+        from vagflasher.interfaces.base import InterfaceError
+        from vagflasher.interfaces.kkl import KKLInterface
+        try:
+            return KKLInterface(port=port, init=init)
+        except InterfaceError as e:
+            raise click.ClickException(str(e)) from e
     if name in ("funkbridge", "funk", "esp32"):
         if protocol == "iso14230":
             raise click.ClickException(
@@ -98,7 +112,7 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
             from vagflasher.interfaces.tp20 import TP20Interface
             return TP20Interface(bus)
         return bus
-    raise click.BadParameter(f"Unknown interface {iface_name!r}. Choose: funkbridge, j2534, cerberus")
+    raise click.BadParameter(f"Unknown interface {iface_name!r}. Choose: funkbridge, j2534, cerberus, kkl")
 
 
 # ── Platform factory ──────────────────────────────────────────────────────────
@@ -140,13 +154,14 @@ def main():
 
 common = [
     click.option("--ecu",       required=True, help="ECU platform: me17, me7, me711, med9 (read-only)"),
-    click.option("--interface", required=True, help="Interface: funkbridge, j2534, cerberus"),
+    click.option("--interface", required=True, help="Interface: funkbridge, j2534, cerberus, kkl"),
     click.option("--host",      default=None,  help="FunkBridge host (default: funkbridge.local)"),
     click.option("--dll",       default=None,  help="J2534 DLL path (auto-detected if omitted)"),
     click.option("--init",      default="fast", type=click.Choice(["fast", "slow"]),
                  help="K-line init (ME7): fast init (default) or 5-baud init at 0x11"),
     click.option("--port",      default="auto",
-                 help="CerberusCAN command COM port (default: auto-detect by USB VID/PID + INFO probe)"),
+                 help="Serial port for --interface cerberus (default: auto-detect by USB VID/PID + INFO "
+                      "probe) or --interface kkl (default: the one FTDI/CH340 port)"),
     click.option("--cerberus-bus", default=1, type=click.IntRange(1, 2), show_default=True,
                  help="CerberusCAN CAN head for ME17 / MED9 (1 or 2)"),
 ]
@@ -321,6 +336,17 @@ def devices(interface, host, dll):
             arch = dll_machine(d["dll"]) or "?"
             warn = "  [red](needs 32-bit Python)[/red]" if arch == "x86" and bits == 64 else ""
             t.add_row(d["name"], d["dll"], arch + warn)
+        console.print(t)
+    elif interface.lower() in ("kkl", "kline", "ftdi", "ch340", "serial"):
+        from vagflasher.interfaces.kkl import list_ports
+        t = Table(title="Serial ports (KKL-looking USB serial first)")
+        t.add_column("Port")
+        t.add_column("VID:PID")
+        t.add_column("Description")
+        t.add_column("")
+        for k in list_ports():
+            vidpid = f"{k.vid:04X}:{k.pid:04X}" if k.vid is not None else "-"
+            t.add_row(k.device, vidpid, k.description or "-", f"[green]{k.kind}[/green]" if k.kind else "")
         console.print(t)
     elif interface.lower() in ("cerberus", "cerberuscan", "orthrus"):
         from vagflasher.interfaces.cerberus import candidate_ports, looks_like_cerberus
