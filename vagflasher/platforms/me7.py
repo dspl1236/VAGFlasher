@@ -100,10 +100,18 @@ class ME7SecurityNotAvailable(ME7FlashError):
 
 
 # [VAG] ident 0x9B on ME7.5 is a 46-byte record, not a bare string (bench
-# 2026-12-02, also what KWPBridge parses): part number [0:12], software
-# version [12:16], coding [16:20] and workshop code [20:24] big-endian
-# (PROVISIONAL split, one ECU), two digits [24:26], component name [26:46].
+# 2026-12-02, two ECUs, also what KWPBridge parses): part number [0:12],
+# software version [12:16], a flag byte [16] (00 / 03), coding [17:20] and
+# workshop code [20:24] big-endian (06AUNI032BT: 00 1D 56 / 00 00 00 01 ->
+# 07510 / 00001; 8E0909518AK: 00 41 47 / 00 00 13 00 -> 16711 / 04864;
+# PROVISIONAL split), two bytes [24:26], component name [26:46].
 IDENT_9B_RECORD_LEN = 46
+
+# How long a StartDiagnosticSession(programming) may keep answering
+# 7F 10 78 before the tool gives up.  NefMoto waits 2 x P3max (10 s) for
+# the final answer; both bench ME7.5 send ~100 pendings in 4 s and then
+# nothing, which is covered by the interface timeout, not by a count.
+PROGRAMMING_SESSION_PENDING_S = 15.0
 
 
 @dataclass
@@ -156,7 +164,7 @@ class ECUIdentity:
         if not self.part_number and len(pn) >= 9:
             self.part_number = pn
         self.software_version = self.software_version or kwp.ident_ascii(value[12:16])
-        self.coding = f"{int.from_bytes(value[16:20], 'big'):05d}"
+        self.coding = f"{int.from_bytes(value[17:20], 'big'):05d}"
         self.wsc = f"{int.from_bytes(value[20:24], 'big'):05d}"
         self.component = kwp.ident_ascii(value[26:46])
         self.calibration_id = self.component
@@ -263,15 +271,24 @@ class ME7Platform:
 
     # ── Transport helpers ───────────────────────────────────────────────────
 
-    async def _send(self, request: bytes, timeout_ms: int = 2000) -> KWPResponse:
+    async def _send(self, request: bytes, timeout_ms: int = 2000,
+                    pending_budget_s: float | None = None) -> KWPResponse:
         """Send a request; on 7F xx 78 keep reading (K-line: the ECU sends
-        the final answer later, the request is not repeated)."""
+        the final answer later, the request is not repeated).  Pendings are
+        limited by count (PENDING_MAX) or, when ``pending_budget_s`` is
+        given, by time: the bench ME7.5 answers 0x85 with ~100 pendings in
+        4 s, far more than the count allows."""
         raw = await self.iface.transact(request, timeout_ms)
         resp = kwp.parse_response(raw)
         pending = 0
+        deadline = (asyncio.get_running_loop().time() + pending_budget_s) if pending_budget_s else None
         while resp.pending:
             pending += 1
-            if pending > PENDING_MAX:
+            if deadline is not None:
+                if asyncio.get_running_loop().time() > deadline:
+                    raise ME7FlashError(f"Still 0x78 responsePending after {pending_budget_s:.0f} s "
+                                        f"({pending} replies)")
+            elif pending > PENDING_MAX:
                 raise ME7FlashError("Too many 0x78 responsePending replies")
             receive = getattr(self.iface, "receive", None)
             if receive is not None:
@@ -388,14 +405,15 @@ class ME7Platform:
         self._log("Starting programming session (0x85)...")
         try:
             resp = await self._send(kwp.req_start_diagnostic_session(Session.PROGRAMMING, PROGRAMMING_BAUD),
-                                    timeout_ms=5000)
+                                    timeout_ms=5000, pending_budget_s=PROGRAMMING_SESSION_PENDING_S)
         except InterfaceError as e:
             raise ME7FlashError(
                 f"StartDiagnosticSession(programming) got no final answer: {e}. "
-                "The ECU acknowledged with 7F 10 78 (responsePending) and then went quiet, which is what "
-                "the bench ME7.5 06AUNI032BT (Unitronic) does at every baud byte while also refusing "
-                "SecurityAccess in every session: it does not enter programming over KWP2000. Nothing was "
-                "written; the ECU answers a new fast init after about 1.5 s."
+                "The ECU answered 7F 10 78 (responsePending) for a few seconds and then went quiet. Both bench "
+                "ME7.5 (a Unitronic 06AUNI032BT and a stock 8E0909518AK, logged in, any baud byte, any "
+                "header/address) do this. NefMoto's notes say ME7.5 bench programming needs pin 121 at +12 V "
+                "besides the usual power pins, and that after an abort you retry on the same power-on. Nothing "
+                "was written; the ECU answers a new fast init after about 1.5 s."
             ) from e
         self._session = Session.PROGRAMMING
         if not resp.ok:

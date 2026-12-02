@@ -302,6 +302,34 @@ class TestBenchME75:
         assert ident.supplier_software_number == "1000011111"
         assert any("not a part number" in line for line in ident.lines())
 
+    def test_stock_9b_record(self):
+        rec = bytes.fromhex(
+            "38 45 30 39 30 39 35 31 38 41 4b 20 30 30 30 36 03 00 41 47 00 00 13 00"
+            "00 d2 31 2e 38 4c 20 52 34 2f 35 56 54 20 20 20 20 20 47 30 31 20")
+        ident = me7.ECUIdentity()
+        ident.apply_0x9b(rec)
+        assert ident.part_number == "8E0909518AK"
+        assert ident.software_version == "0006"
+        assert ident.coding == "16711" and ident.wsc == "04864"
+        assert ident.component == "1.8L R4/5VT     G01"
+
+    @pytest.mark.asyncio
+    async def test_many_pendings_within_budget_are_fine(self):
+        """~100 pendings in 4 s before the answer must not trip the count."""
+        fake = script_ecu(FakeKLineInterface())
+        fake.rules = [r for r in fake.rules if r.request != bytes([0x10, 0x85])]
+        fake.on(bytes([0x10, 0x85]), [PENDING] * 120 + [positive(0x10, 0x85)], prefix=True)
+        plat = ME7Platform(fake)
+        await plat.identify()
+        await plat.start_programming_session()
+        assert plat._unlocked
+
+    def test_sa2_me7_bench_vector(self):
+        """Seed/key pair accepted by the stock ME7.5 8E0909518AK (67 02 34)."""
+        assert sa2_me7(bytes.fromhex("d0cc3c1a")) == bytes.fromhex("614dc390")
+        assert sa2_me7(bytes.fromhex("49 03 51 3e")) == bytes.fromhex("3d 47 2c e4")
+        assert sa2_me7(bytes.fromhex("bf 2f b9 7e")) == bytes.fromhex("a1 58 4f 78")
+
     @pytest.mark.asyncio
     async def test_security_refused_in_standard_session_continues_to_0x85(self):
         fake = script_ecu(FakeKLineInterface())
