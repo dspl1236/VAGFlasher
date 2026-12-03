@@ -77,6 +77,16 @@ def sub3(n: int, v: int) -> bytes:         # SUB Rn,#data3    28 n:0###
     return bytes([0x28, (_gpr(n) << 4) | v])
 
 
+def add_rr(n: int, m: int) -> bytes:       # ADD Rn,Rm        00 nm
+    return bytes([0x00, (_gpr(n) << 4) | _gpr(m)])
+
+
+def shr(n: int, v: int) -> bytes:          # SHR Rn,#data4    7C #n
+    if not 0 <= v <= 15:
+        raise ValueError("data4 is 0..15")
+    return bytes([0x7C, (v << 4) | _gpr(n)])
+
+
 def and_imm(n: int, v: int) -> bytes:      # AND Rn,#data16   66 Fn ## ##
     return bytes([0x66, 0xF0 | _gpr(n)]) + _w(v)
 
