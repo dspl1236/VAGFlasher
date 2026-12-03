@@ -400,8 +400,9 @@ def bsl():
 @bsl.command("read")
 @click.option("--port",   default="auto", help="KKL serial port (auto: first KKL-looking USB serial)")
 @click.option("--what",   default="flash", show_default=True,
-              type=click.Choice(["flash", "maskrom", "range"]),
-              help="flash: 1 MB external flash at 0x800000; maskrom: 32 KB internal ROM")
+              type=click.Choice(["flash", "maskrom", "eeprom", "range"]),
+              help="flash: 1 MB external flash at 0x800000; maskrom: 32 KB internal ROM; "
+                   "eeprom: 512 B 95040 on the SSC (ME7.5)")
 @click.option("--address", default=None, help="--what range: start address (hex)")
 @click.option("--size",    default=None, help="--what range: size (hex)")
 @click.option("--baud",   default=9600, show_default=True, type=int,
@@ -418,6 +419,8 @@ def bsl_read(port, what, address, size, baud, output):
         addr, length = B.EXT_FLASH
     elif what == "maskrom":
         addr, length = B.MASK_ROM
+    elif what == "eeprom":
+        addr, length = None, B.EEPROM_95040_SIZE
     else:
         if address is None or size is None:
             raise click.UsageError("--what range needs --address and --size")
@@ -437,9 +440,6 @@ def bsl_read(port, what, address, size, baud, output):
             except ValueError as e:
                 raise click.UsageError(str(e)) from e
             ldr.set_baud(baud)
-        if addr >= 0x10000:                   # outside internal ROM/RAM/SFRs: external bus
-            ldr.configure_bus()
-        console.print(f"Reading {length:#x} bytes from {addr:#08x} at {ser.baudrate} baud")
         last = [-1]
 
         def progress(done, total):
@@ -447,7 +447,15 @@ def bsl_read(port, what, address, size, baud, output):
             if pct != last[0] and pct % 5 == 0:
                 last[0] = pct
                 console.print(f"  {pct:3d}%  {done:#x}/{total:#x}")
-        data = ldr.read(addr, length, progress=progress)
+        if what == "eeprom":
+            console.print(f"Reading the {length} B EEPROM over the SSC at {ser.baudrate} baud")
+            ldr.eeprom_init()
+            data = ldr.read_eeprom(length, progress=progress)
+        else:
+            if addr >= 0x10000:               # outside internal ROM/RAM/SFRs: external bus
+                ldr.configure_bus()
+            console.print(f"Reading {length:#x} bytes from {addr:#08x} at {ser.baudrate} baud")
+            data = ldr.read(addr, length, progress=progress)
     except B.BSLError as e:
         raise click.ClickException(str(e)) from e
     finally:

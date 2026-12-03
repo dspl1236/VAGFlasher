@@ -80,6 +80,23 @@ ME75_BUS_CONFIG: tuple[tuple[str, int, int], ...] = (
     ("BUSCON2", 0xFF16, 0x04AD),
 )
 
+# 95040 EEPROM on the SSC (synchronous serial port), as the 4B0906018CM
+# firmware drives it: port setup at flash 0x823134 (CS P4.7 high and output;
+# P3.8 MRST input, P3.9 MTSR and P3.13 SCLK push-pull outputs), SSC setup at
+# 0x823154 with SSCCON=4637h (master, 8 bit, MSB first, PH=1, PO=0) and
+# SSCBR=000Bh (24 MHz / (2 * 12) = 1 MHz) passed in from 0x894EF4, and
+# BCLR/BSET P4.7 around each transfer.  Instructions: ST M95040 datasheet,
+# READ = 03h with address bit 8 in bit 3 (0Bh for the upper half).
+P3, DP3, ODP3 = 0xFFC4, 0xFFC6, 0xF1C6
+P4, DP4 = 0xFFC8, 0xFFCA
+SSCCON, SSCTB, SSCRB, SSCBR = 0xFFB2, 0xF0B0, 0xF0B2, 0xF0B4
+SSCCON_EN = 0x8000
+ME75_SSCCON = 0x4637
+ME75_SSCBR = 0x000B
+EEPROM_CS_BIT = 7               # P4.7, active low
+EE_READ = 0x03
+EEPROM_95040_SIZE = 512
+
 MASK_ROM = (0x000000, 0x8000)     # 32 KB internal ROM, readable in BSL mode
 EXT_FLASH = (0x800000, 0x100000)  # AM29F800BB on the ME7.5 boards
 
@@ -211,11 +228,10 @@ class C167BootLoader:
         return buf
 
     def _send(self, data: bytes) -> None:
-        for b in data:
-            self.port.write(bytes([b]))
-            e = self._recv(1, 1.0)
-            if e != bytes([b]):
-                raise BSLError(f"K-line echo: sent {b:02X}, got {e.hex() or 'nothing'}")
+        self.port.write(data)
+        e = self._recv(len(data), 1.0 + len(data) * 11 / self.port.baudrate)
+        if e != data:
+            raise BSLError(f"K-line echo: sent {data.hex(' ')}, got {e.hex(' ') or 'nothing'}")
 
     # BSL entry
     def connect(self) -> BSLInfo:
@@ -309,3 +325,49 @@ class C167BootLoader:
             raise BSLError(f"link at {target} baud reads garbage; power-cycle into boot mode")
         self.log(f"S0BG={bg}, link at {target} baud")
         return target
+
+    # 95040 EEPROM over the SSC
+    def modify_word(self, addr: int, set_bits: int = 0, clear_bits: int = 0) -> int:
+        v = (self.read_word(addr) & ~clear_bits | set_bits) & 0xFFFF
+        self.write_word(addr, v)
+        return v
+
+    def eeprom_init(self) -> None:
+        """Port and SSC setup copied from the firmware's own EEPROM driver."""
+        cs = 1 << EEPROM_CS_BIT
+        self.modify_word(P4, set_bits=cs)                       # CS high (deselected) ...
+        self.modify_word(DP4, set_bits=cs)                      # ... and driven
+        self.modify_word(P3, set_bits=(1 << 8) | (1 << 9) | (1 << 13))
+        self.modify_word(DP3, set_bits=(1 << 9) | (1 << 13), clear_bits=1 << 8)
+        self.modify_word(ODP3, set_bits=1 << 8, clear_bits=(1 << 9) | (1 << 13))
+        self.write_word(SSCCON, ME75_SSCCON)                    # SSCEN=0: programming mode
+        self.write_word(SSCBR, ME75_SSCBR)
+        self.write_word(SSCCON, ME75_SSCCON | SSCCON_EN)
+        self.log(f"SSC: SSCCON={ME75_SSCCON | SSCCON_EN:04X} SSCBR={ME75_SSCBR:04X}, CS P4.7")
+
+    def _cs(self, low: bool) -> None:
+        cs = 1 << EEPROM_CS_BIT
+        self.modify_word(P4, clear_bits=cs) if low else self.modify_word(P4, set_bits=cs)
+
+    def spi_xfer(self, out: int) -> int:
+        """One byte out and in.  The host round trip (milliseconds) is far
+        longer than the 8 us transfer at 1 MHz, so SSCRB is ready."""
+        self.write_word(SSCTB, out)
+        return self.read_word(SSCRB) & 0xFF
+
+    def read_eeprom(self, size: int = EEPROM_95040_SIZE,
+                    progress: Callable[[int, int], None] | None = None) -> bytes:
+        """Read a 95040 (512 B) in 256-byte halves (READ 03h / 0Bh)."""
+        out = bytearray()
+        for half in range(0, size, 256):
+            self._cs(True)
+            try:
+                self.spi_xfer(EE_READ | ((half >> 8) & 1) << 3)
+                self.spi_xfer(half & 0xFF)
+                for _ in range(min(256, size - half)):
+                    out.append(self.spi_xfer(0xFF))
+                    if progress:
+                        progress(len(out), size)
+            finally:
+                self._cs(False)
+        return bytes(out)

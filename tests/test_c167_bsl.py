@@ -153,7 +153,31 @@ class FakeBSL:
                 self.s0bg = x | y << 8
             else:
                 self.mem[addr], self.mem[addr + 1] = x, y
+            if addr == bsl.P4:
+                self._ee_cs()
+            if addr == bsl.SSCTB:
+                self._ssc(x)
             self._answer(b"W")
+
+    # SSC + 95040: a READ (03h / 0Bh) streams from the address sent
+    eeprom = bytes((i * 7 + 3) & 0xFF for i in range(512))
+
+    def _ee_cs(self):
+        selected = (self.word(bsl.P4) >> 7) & 1 == 0 and (self.word(bsl.DP4) >> 7) & 1
+        if selected and not getattr(self, "_ee_sel", False):
+            self._ee_seq = []
+        self._ee_sel = bool(selected)
+
+    def _ssc(self, out):
+        enabled = self.word(bsl.SSCCON) == bsl.ME75_SSCCON | bsl.SSCCON_EN
+        resp = 0xFF
+        if enabled and getattr(self, "_ee_sel", False):
+            seq = self._ee_seq
+            if len(seq) >= 2 and seq[0] & 0xF7 == bsl.EE_READ:
+                a = (((seq[0] >> 3) & 1) << 8 | seq[1]) + len(seq) - 2
+                resp = self.eeprom[a & 0x1FF]
+            seq.append(out)
+        self.mem[bsl.SSCRB], self.mem[bsl.SSCRB + 1] = resp, 0
 
     def word(self, addr):
         return self.mem.get(addr, 0xFF) | self.mem.get(addr + 1, 0xFF) << 8
@@ -233,3 +257,19 @@ def test_cli_reads_maskrom_range(monkeypatch, tmp_path):
     assert r.exit_code == 0, r.output
     assert out.read_bytes() == bytes(range(0xA0, 0xB0))
     assert fake.word(0xFF0C) == 0xFFFF            # internal range: bus left alone
+
+
+def test_eeprom_read_uses_firmware_setup():
+    fake = FakeBSL()
+    ldr = connected(fake)
+    ldr.eeprom_init()
+    assert fake.word(bsl.SSCCON) == 0xC637 and fake.word(bsl.SSCBR) == 0x000B
+    assert fake.word(bsl.DP4) & 0x80 and fake.word(bsl.P4) & 0x80      # CS output, high
+    assert ldr.read_eeprom() == FakeBSL.eeprom
+    assert fake.word(bsl.P4) & 0x80                                    # deselected after
+
+
+def test_eeprom_without_ssc_setup_reads_ff():
+    fake = FakeBSL()
+    ldr = connected(fake)
+    assert ldr.read_eeprom(16) == bytes([0xFF]) * 16
