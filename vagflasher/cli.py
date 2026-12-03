@@ -221,9 +221,13 @@ def identify(ecu, interface, host, dll, init, slow_address, port, cerberus_bus):
 @click.option("--force",    is_flag=True,  help="ME7: flash even if the file's part number differs from the ECU's")
 @click.option("--all-sectors", is_flag=True,
               help="ME7: erase and write every sector, even those the ECU's checksum says already match")
+@click.option("--fix-checksums", is_flag=True,
+              help="ME7: correct the file's checksums before flashing (a corrected copy is saved)")
+@click.option("--ignore-checksums", is_flag=True,
+              help="ME7: flash even if the file's checksums do not verify")
 @click.option("--dry-run",  is_flag=True,  help="Validate the file and show the plan without connecting")
 def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberus_bus, bcb_key, layout, force,
-          all_sectors, dry_run):
+          all_sectors, fix_checksums, ignore_checksums, dry_run):
     """Flash a .bin file to the ECU."""
     family = _ecu_family(ecu)
     if family == "med9":
@@ -235,6 +239,22 @@ def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberu
 
     if family == "me7":
         from vagflasher.platforms import me7
+        if fix_checksums and ignore_checksums:
+            raise click.UsageError("--fix-checksums and --ignore-checksums exclude each other")
+        mode = "fix" if fix_checksums else "ignore" if ignore_checksums else "check"
+        try:
+            me7.validate_rom(data)
+            fixed, report = me7.checksum_gate(data, mode)
+        except me7.ME7FlashError as e:
+            raise click.ClickException(str(e)) from e
+        for line in report:
+            console.print(f"  {line}")
+        if fixed != data:
+            src = Path(bin_file)
+            out = src.with_name(src.stem + ".csfixed" + src.suffix)
+            out.write_bytes(fixed)
+            console.print(f"  Corrected copy saved: {out} (this is what will be flashed)")
+            data = fixed
         try:
             blocks = me7.split_into_sectors(data, layout or me7.DEFAULT_LAYOUT)
         except me7.ME7FlashError as e:
@@ -503,3 +523,155 @@ def bsl_read(port, what, address, size, baud, output):
         for page, code, flag in B.programming_record(data):
             state = "[red]SET (P0602 programming error)[/red]" if flag else "clear"
             console.print(f"  page {page}: flash tool code {code!r}, programming flag {state}")
+
+
+@bsl.command("write")
+@click.argument("bin_file", type=click.Path(exists=True))
+@click.option("--port",   default="auto", help="KKL serial port (auto: first KKL-looking USB serial)")
+@click.option("--baud",   default=125000, show_default=True, type=int,
+              help="Link speed after loading (from f_CPU 24 MHz; 125000 measured on an FT232R KKL)")
+@click.option("--layout", default=None, help="Flash sector layout (default 29F800BB)")
+@click.option("--backup", default=None,
+              help="Where to save the flash as read before writing (default: next to BIN_FILE)")
+@click.option("--force",  is_flag=True, help="Write even if the file's part number differs from the ECU's")
+@click.option("--fix-checksums", is_flag=True, help="Correct the file's ME7 checksums first")
+@click.option("--ignore-checksums", is_flag=True, help="Write even if the checksums do not verify")
+def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore_checksums):
+    """Write a 1 MB ME7.5 image in boot mode (no KWP2000 login).
+
+    Reads the whole flash first and saves it as a backup, checks the part
+    number, then erases, programs and read-back verifies only the sectors
+    that differ.  Power the ECU up with the boot pin grounded first.
+    """
+    import datetime
+
+    import serial
+
+    from vagflasher.interfaces.kkl import find_port
+    from vagflasher.platforms import c167_bsl as B
+    from vagflasher.platforms import me7
+
+    data = Path(bin_file).read_bytes()
+    if fix_checksums and ignore_checksums:
+        raise click.UsageError("--fix-checksums and --ignore-checksums exclude each other")
+    mode = "fix" if fix_checksums else "ignore" if ignore_checksums else "check"
+    layout = layout or me7.DEFAULT_LAYOUT
+    try:
+        me7.validate_rom(data)
+        image, report = me7.checksum_gate(data, mode)
+        sizes = me7.SECTOR_LAYOUTS[layout]
+    except me7.ME7FlashError as e:
+        raise click.ClickException(str(e)) from e
+    except KeyError:
+        raise click.ClickException(f"unknown layout {layout!r}") from None
+    for line in report:
+        console.print(f"  {line}")
+    src = Path(bin_file)
+    if image != data:
+        out = src.with_name(src.stem + ".csfixed" + src.suffix)
+        out.write_bytes(image)
+        console.print(f"  Corrected copy saved: {out} (this is what will be written)")
+    try:
+        B.baud_plan(baud)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    if port == "auto":
+        port = find_port()
+    try:
+        ser = serial.Serial(port, B.BSL_BAUD, timeout=0.05)
+    except (serial.SerialException, OSError) as e:
+        raise click.ClickException(f"cannot open {port}: {e}") from e
+    try:
+        ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
+        ldr.connect(flash=True)
+        if baud != B.BSL_BAUD:
+            ldr.set_baud(baud)
+        ldr.configure_bus()
+        console.print("Reading the current flash (backup)...")
+        addr, size = B.EXT_FLASH
+        current = ldr.read(addr, size)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        bpath = Path(backup) if backup else src.with_name(f"{src.stem}.backup-{stamp}.bin")
+        bpath.write_bytes(current)
+        console.print(f"  Backup saved: {bpath}")
+        on_ecu, in_file = me7.rom_part_numbers(current), me7.rom_part_numbers(image)
+        console.print(f"  ECU part number(s): {', '.join(on_ecu) or 'none found'}; "
+                      f"file: {', '.join(in_file) or 'none found'}")
+        if not force and on_ecu and in_file and not set(on_ecu) & set(in_file):
+            raise click.ClickException("part numbers differ; nothing written (--force to override)")
+        todo = B.changed_sectors(current, image, sizes)
+        console.print(f"{len(todo)} of {len(sizes)} sector(s) differ")
+        for i, (a, chunk) in enumerate(todo, 1):
+            console.print(f"  [{i}/{len(todo)}] 0x{a:06X} ({len(chunk) // 1024} KB): erase, program, verify")
+            ldr.write_sector(a, chunk)
+    except B.BSLError as e:
+        raise click.ClickException(f"{e}. The backup (if saved) holds the flash as it was; "
+                                   "boot mode still works, so retry or write the backup back.") from e
+    finally:
+        ser.close()
+    console.print("[green]Boot-mode write complete and verified.[/green] Remove the boot-pin "
+                  "ground and power-cycle the ECU.")
+
+
+@bsl.command("write-eeprom")
+@click.argument("epr_file", type=click.Path(exists=True))
+@click.option("--port",   default="auto", help="KKL serial port (auto: first KKL-looking USB serial)")
+@click.option("--baud",   default=125000, show_default=True, type=int,
+              help="Link speed after loading (from f_CPU 24 MHz; 125000 measured on an FT232R KKL)")
+@click.option("--backup", default=None,
+              help="Where to save the EEPROM as read before writing (default: next to EPR_FILE)")
+@click.option("--force",  is_flag=True,
+              help="Write even if a page checksum fails in the file where it passes on the ECU")
+def bsl_write_eeprom(epr_file, port, baud, backup, force):
+    """Write a 512 B 95040 EEPROM image in boot mode (ME7.5, CS P4.7).
+
+    Reads the EEPROM first and saves it as a backup, refuses a file whose page
+    checksum fails on a page where the ECU's current copy passes (a broken
+    edit), then writes only the 16-byte pages that differ and reads back.
+    The EEPROM holds immobilizer and adaptation data: keep the backup.
+    """
+    import datetime
+
+    import serial
+
+    from vagflasher.interfaces.kkl import find_port
+    from vagflasher.platforms import c167_bsl as B
+
+    data = Path(epr_file).read_bytes()
+    if len(data) != B.EEPROM_95040_SIZE:
+        raise click.ClickException(f"EEPROM image must be {B.EEPROM_95040_SIZE} bytes, got {len(data)}")
+    try:
+        B.baud_plan(baud)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    if port == "auto":
+        port = find_port()
+    try:
+        ser = serial.Serial(port, B.BSL_BAUD, timeout=0.05)
+    except (serial.SerialException, OSError) as e:
+        raise click.ClickException(f"cannot open {port}: {e}") from e
+    src = Path(epr_file)
+    try:
+        ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
+        ldr.connect()
+        if baud != B.BSL_BAUD:
+            ldr.set_baud(baud)
+        ldr.eeprom_init()
+        current = ldr.read_eeprom()
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        bpath = Path(backup) if backup else src.with_name(f"{src.stem}.backup-{stamp}.bin")
+        bpath.write_bytes(current)
+        console.print(f"  Backup saved: {bpath}")
+        broken = [p for p in range(32)
+                  if B.eeprom_page_checksum_ok(current, p) and not B.eeprom_page_checksum_ok(data, p)]
+        if broken and not force:
+            raise click.ClickException(
+                f"page checksum fails in the file on page(s) {broken} where the ECU's copy passes; "
+                "nothing written (fix the checksums, or --force)")
+        n = ldr.write_eeprom(data, current)
+    except B.BSLError as e:
+        raise click.ClickException(f"{e}. The backup (if saved) holds the EEPROM as it was.") from e
+    finally:
+        ser.close()
+    console.print(f"[green]{n} page(s) written and verified.[/green] Remove the boot-pin ground and "
+                  "power-cycle the ECU.")

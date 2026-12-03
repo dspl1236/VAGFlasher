@@ -233,6 +233,45 @@ def validate_rom(data: bytes) -> None:
         raise ME7FlashError(f"ME7 image must be exactly {FLASH_SIZE // 1024} KB, got {kb} KB{hint}")
 
 
+CHECKSUM_MODES = ("check", "fix", "ignore")
+
+
+def checksum_report(result) -> list[str]:
+    """ASCII lines for a ChecksumResult (its own summary uses check marks)."""
+    return [line.replace("✓", "OK").replace("✗", "BAD").strip()
+            for line in result.summary().splitlines()]
+
+
+def checksum_gate(data: bytes, mode: str = "check") -> tuple[bytes, list[str]]:
+    """The ME7 checksum gate in front of a flash.
+
+    ``check``: refuse an image whose checksums do not verify (main checksum
+    missing or wrong, or a multipoint / CRC32 layer found but wrong).
+    ``fix``: correct them and return the corrected image.  ``ignore``: no
+    check.  Returns the image to flash and a report.
+    """
+    from . import me7_checksum
+
+    if mode not in CHECKSUM_MODES:
+        raise ValueError(f"checksum mode {mode!r}")
+    if mode == "ignore":
+        return data, ["Checksums: not checked (--ignore-checksums)"]
+    result = me7_checksum.check_image(data)
+    lines = checksum_report(result)
+    if result.all_ok:
+        return data, lines
+    if mode == "check":
+        raise ME7FlashError(
+            "ME7 checksums do not verify; flashing this file could leave the ECU unable to "
+            "start. " + "; ".join(lines) + ". Use --fix-checksums to correct them (a corrected "
+            "copy is saved), or --ignore-checksums if you know the file is right.")
+    fixed, after = me7_checksum.fix_image(data)
+    if not after.all_ok:
+        raise ME7FlashError("ME7 checksums could not be corrected: "
+                            + "; ".join(checksum_report(after)))
+    return fixed, ["Checksums corrected:"] + checksum_report(after)
+
+
 def split_into_sectors(data: bytes, layout: str = DEFAULT_LAYOUT,
                        base: int = FLASH_BASE) -> list[FlashBlock]:
     """Cut a 1 MB image into FlashBlocks following the sector table."""

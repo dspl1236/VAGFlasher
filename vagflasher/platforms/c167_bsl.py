@@ -68,6 +68,21 @@ BSL_IDS = {0xC5: "C167 derivative"}          # UM ch. 14; C5 measured on the ben
 
 CMD_READ = 0x52         # 'R'
 CMD_WRITE = 0x57        # 'W'
+CMD_ERASE = 0x45        # 'E'  (flash stage only)
+CMD_PROGRAM = 0x50      # 'P'  (flash stage only)
+ACK_FAIL = 0x58         # 'X'
+
+# AM29F800 in word mode, as the Bosch programming kernel drives it (flash
+# 0x8050D0 ID read, 0x8051D4 program, 0x8052BE reset): unlock AA -> 0x80AAAA,
+# 55 -> 0x805554 (word addresses 5555h/2AAAh; A18-A11 are don't-care for
+# unlock cycles, Am29F800B datasheet command table note 5).  Program: A0 then
+# the data word; sector erase: 80, AA, 55, then 30 to the sector.  Status:
+# reads return the data (program) or FFFF (erase) when done, DQ5 = timed out.
+FLASH_SEG = 0x80
+FLASH_UNLOCK1 = 0xAAAA
+FLASH_UNLOCK2 = 0x5554
+PROG_BUF = 0xF600       # internal RAM below the stage (C167CR IRAM F600h-FDFFh)
+PROG_CHUNK = 256
 READ_CHUNK = 0x800
 
 # Bosch ME7.5 startup bus configuration (mask ROM 0x6474), in the order the
@@ -95,6 +110,11 @@ ME75_SSCCON = 0x4637
 ME75_SSCBR = 0x000B
 EEPROM_CS_BIT = 7               # P4.7, active low
 EE_READ = 0x03
+EE_WRITE = 0x02         # A8 in bit 3, as READ (ST M95040 datasheet, instruction table)
+EE_WREN = 0x06
+EE_RDSR = 0x05
+EE_WIP, EE_WEL, EE_BP = 0x01, 0x02, 0x0C       # status register bits
+EE_PAGE = 16
 EEPROM_95040_SIZE = 512
 
 # 95040 pages 30 and 31 (16 bytes each): flash tool code at bytes 2..7, the
@@ -125,7 +145,9 @@ class BSLError(Exception):
 
 
 # ── the two stages ────────────────────────────────────────────────────────
-def build_stage2() -> bytes:
+def build_stage2(flash: bool = False) -> bytes:
+    """The command loop.  ``flash=False`` is byte for byte the stage that read
+    the bench ECU; ``flash=True`` adds 'E' (sector erase) and 'P' (program)."""
     a = A.Asm(STAGE2_ORG)
     n = [0]
 
@@ -159,7 +181,17 @@ def build_stage2() -> bytes:
     a.jmpr("EQ", "read")
     a.emit(A.cmp_imm(1, CMD_WRITE))
     a.jmpr("EQ", "write")
+    if flash:
+        a.emit(A.cmp_imm(1, CMD_ERASE))
+        a.jmpr("EQ", "erase_j")
+        a.emit(A.cmp_imm(1, CMD_PROGRAM))
+        a.jmpr("EQ", "prog_j")
     a.jmpr("UC", "main")
+    if flash:
+        a.label("erase_j")
+        a.jmpa("UC", "erase")
+        a.label("prog_j")
+        a.jmpa("UC", "program")
 
     a.label("read")
     addr()
@@ -183,8 +215,87 @@ def build_stage2() -> bytes:
     tx(1)                                                  # ack = 'W'
     a.jmpa("UC", "main")
 
+    if flash:
+        _flash_commands(a, rx, tx, addr)
     b = a.build()
     return b + (b"\x00" if len(b) % 2 else b"")
+
+
+def _flash_commands(a, rx, tx, addr) -> None:
+    """'E seg hi lo' and 'P seg hi lo nhi nlo <n bytes>'.  Registers: R3:R4
+    target, R5 data, R6 scratch, R7 buffer pointer, R8 bytes left, R9
+    scratch, R12 = flash segment, R10/R11 = unlock offsets, R13 = command."""
+    def setup() -> None:
+        a.emit(A.mov_imm(12, FLASH_SEG), A.mov_imm(10, FLASH_UNLOCK1),
+               A.mov_imm(11, FLASH_UNLOCK2))
+
+    def cycle(off_reg: int, value: int) -> None:
+        a.emit(A.mov_imm(13, value), A.exts_r(12), A.mov_st(off_reg, 13))
+
+    def poll(want_reg: int, ok: str, n: int) -> None:
+        """Read [R3:R4] until it equals R<want_reg>; on DQ5 read once more."""
+        a.label(f"poll{n}")
+        a.emit(A.exts_r(3), A.mov_ld(6, 4), A.cmp_rr(6, want_reg))
+        a.jmpr("EQ", ok)
+        a.emit(A.mov_rr(9, 6), A.and_imm(9, 0x0020))
+        a.jmpr("Z", f"poll{n}")
+        a.emit(A.exts_r(3), A.mov_ld(6, 4), A.cmp_rr(6, want_reg))
+        a.jmpr("EQ", ok)
+        a.jmpa("UC", "fail")
+
+    # E: sector erase
+    a.label("erase")
+    addr()
+    setup()
+    cycle(10, 0x00AA)
+    cycle(11, 0x0055)
+    cycle(10, 0x0080)
+    cycle(10, 0x00AA)
+    cycle(11, 0x0055)
+    a.emit(A.mov_imm(13, 0x0030), A.exts_r(3), A.mov_st(4, 13))    # 30 to the sector
+    a.emit(A.mov_imm(5, 0xFFFF))
+    poll(5, "erase_ok", 1)
+    a.label("erase_ok")
+    tx(1)                                                          # ack 'E'
+    a.jmpa("UC", STAGE2_ORG)
+
+    # P: receive n bytes into PROG_BUF, then program them word by word
+    a.label("program")
+    addr()
+    rx(8)
+    a.emit(A.shl(8, 8))
+    rx(6)
+    a.emit(A.or_rr(8, 6))                                          # R8 = byte count
+    a.emit(A.mov_imm(7, PROG_BUF), A.mov_rr(5, 8))
+    a.label("pbuf")
+    rx(6)
+    a.emit(A.movb_st(7, 12), A.add3(7, 1), A.sub3(5, 1))           # [R7] <- RL6
+    a.jmpr("NZ", "pbuf")
+    setup()
+    a.emit(A.mov_imm(7, PROG_BUF))
+    a.label("pword")
+    a.emit(A.mov_ld(5, 7), A.add3(7, 2), A.cmp_imm(5, 0xFFFF))     # R5 = next word
+    a.jmpr("EQ", "pnext")                                          # erased value: skip
+    cycle(10, 0x00AA)
+    cycle(11, 0x0055)
+    cycle(10, 0x00A0)
+    a.emit(A.exts_r(3), A.mov_st(4, 5))
+    poll(5, "pnext", 2)
+    a.label("pnext")
+    a.emit(A.add3(4, 2), A.sub3(8, 2))
+    a.jmpr("NZ", "pword")
+    tx(1)                                                          # ack 'P'
+    a.jmpa("UC", STAGE2_ORG)
+
+    # failure: chip back to read mode (F0), answer 'X'
+    a.label("fail")
+    setup()
+    cycle(10, 0x00AA)
+    cycle(11, 0x0055)
+    cycle(10, 0x00F0)
+    a.emit(A.mov_imm(1, ACK_FAIL))
+    tx(1)
+    a.jmpa("UC", STAGE2_ORG)
 
 
 def build_stage1(stage2_len: int) -> bytes:
@@ -235,6 +346,7 @@ class C167BootLoader:
     def __init__(self, port, log: Callable[[str], None] | None = None):
         self.port = port
         self.log = log or (lambda m: None)
+        self.flash_stage = False
         self.stage2 = build_stage2()
         self.stage1 = build_stage1(len(self.stage2))
         self.info: BSLInfo | None = None
@@ -253,7 +365,13 @@ class C167BootLoader:
             raise BSLError(f"K-line echo: sent {data.hex(' ')}, got {e.hex(' ') or 'nothing'}")
 
     # BSL entry
-    def connect(self) -> BSLInfo:
+    def connect(self, flash: bool = False) -> BSLInfo:
+        """Enter the BSL and load the stages; ``flash=True`` loads the stage
+        with sector erase and program commands."""
+        if flash:
+            self.flash_stage = True
+            self.stage2 = build_stage2(flash=True)
+            self.stage1 = build_stage1(len(self.stage2))
         self.port.baudrate = BSL_BAUD
         self.port.reset_input_buffer()
         self.port.write(b"\x00")
@@ -374,6 +492,58 @@ class C167BootLoader:
         self.write_word(SSCTB, out)
         return self.read_word(SSCRB) & 0xFF
 
+    def eeprom_status(self) -> int:
+        self._cs(True)
+        try:
+            self.spi_xfer(EE_RDSR)
+            return self.spi_xfer(0xFF)
+        finally:
+            self._cs(False)
+
+    def write_eeprom(self, data: bytes, current: bytes | None = None,
+                     progress: Callable[[int, int], None] | None = None) -> int:
+        """Write the 16-byte pages of ``data`` that differ from ``current``
+        (read first when not given), poll WIP after each, then read back.
+        Returns the number of pages written."""
+        size = len(data)
+        if size % EE_PAGE or size > EEPROM_95040_SIZE:
+            raise ValueError(f"EEPROM image must be whole 16-byte pages, at most {EEPROM_95040_SIZE} B")
+        status = self.eeprom_status()
+        if status & EE_BP:
+            raise BSLError(f"EEPROM block protection set (status {status:02X}); nothing written")
+        if current is None:
+            current = self.read_eeprom(size)
+        pages = [p for p in range(size // EE_PAGE)
+                 if data[p * EE_PAGE:(p + 1) * EE_PAGE] != current[p * EE_PAGE:(p + 1) * EE_PAGE]]
+        for i, page in enumerate(pages, 1):
+            addr = page * EE_PAGE
+            self._cs(True)
+            self.spi_xfer(EE_WREN)
+            self._cs(False)
+            if not self.eeprom_status() & EE_WEL:
+                raise BSLError(f"EEPROM page {page}: write enable did not latch")
+            self._cs(True)
+            try:
+                self.spi_xfer(EE_WRITE | ((addr >> 8) & 1) << 3)
+                self.spi_xfer(addr & 0xFF)
+                for b in data[addr:addr + EE_PAGE]:
+                    self.spi_xfer(b)
+            finally:
+                self._cs(False)                         # rising CS starts the write cycle
+            for _ in range(100):                        # each poll is a host round trip (ms)
+                if not self.eeprom_status() & EE_WIP:
+                    break
+            else:
+                raise BSLError(f"EEPROM page {page}: write cycle did not finish")
+            if progress:
+                progress(i, len(pages))
+        back = self.read_eeprom(size)
+        if back != data:
+            bad = next(i for i in range(size) if back[i] != data[i])
+            raise BSLError(f"EEPROM verify: first difference at 0x{bad:03X}")
+        self.log(f"EEPROM: {len(pages)} page(s) written and verified")
+        return len(pages)
+
     def read_eeprom(self, size: int = EEPROM_95040_SIZE,
                     progress: Callable[[int, int], None] | None = None) -> bytes:
         """Read a 95040 (512 B) in 256-byte halves (READ 03h / 0Bh)."""
@@ -390,3 +560,72 @@ class C167BootLoader:
             finally:
                 self._cs(False)
         return bytes(out)
+
+    # flash erase / program (needs connect(flash=True))
+    def erase_sector(self, addr: int, timeout: float = 30.0) -> None:
+        """Sector erase at ``addr`` (any address inside the sector)."""
+        self._require_flash()
+        seg, off = addr >> 16, addr & 0xFFFF
+        self._send(bytes([CMD_ERASE, seg, off >> 8, off & 0xFF]))
+        a = self._recv(1, timeout)
+        if a != bytes([CMD_ERASE]):
+            raise BSLError(f"erase {addr:06X}: {'failed (DQ5)' if a == bytes([ACK_FAIL]) else 'no ack'}"
+                           f" ({a.hex() or 'nothing'})")
+
+    def program(self, addr: int, data: bytes,
+                progress: Callable[[int, int], None] | None = None) -> None:
+        """Program ``data`` at ``addr`` (word aligned, erased flash); FFFF words are skipped."""
+        self._require_flash()
+        if addr & 1 or len(data) & 1:
+            raise ValueError("program: address and length must be even")
+        done = 0
+        while done < len(data):
+            a = addr + done
+            n = min(PROG_CHUNK, len(data) - done, 0x10000 - (a & 0xFFFF))
+            chunk = data[done:done + n]
+            if chunk != b"\xff" * n:
+                seg, off = a >> 16, a & 0xFFFF
+                self._send(bytes([CMD_PROGRAM, seg, off >> 8, off & 0xFF, n >> 8, n & 0xFF]) + chunk)
+                ack = self._recv(1, 2.0)
+                if ack != bytes([CMD_PROGRAM]):
+                    raise BSLError(f"program {a:06X}+{n:#x}: "
+                                   f"{'failed (DQ5)' if ack == bytes([ACK_FAIL]) else 'no ack'}"
+                                   f" ({ack.hex() or 'nothing'})")
+            done += n
+            if progress:
+                progress(done, len(data))
+
+    def write_sector(self, addr: int, data: bytes,
+                     progress: Callable[[int, int], None] | None = None) -> None:
+        """Erase, program and read back one sector."""
+        self.erase_sector(addr)
+        self.program(addr, data, progress)
+        back = self.read(addr, len(data))
+        if back != data:
+            bad = next(i for i in range(len(data)) if back[i] != data[i])
+            raise BSLError(f"verify {addr:06X}: first difference at +{bad:#x}")
+
+    def _require_flash(self) -> None:
+        if not self.flash_stage:
+            raise BSLError("connect(flash=True) first: the read-only stage has no erase/program")
+
+
+def changed_sectors(current: bytes, image: bytes, sizes, base: int = EXT_FLASH[0]):
+    """(address, data) for each sector of ``image`` that differs from ``current``."""
+    out, off = [], 0
+    for size in sizes:
+        if image[off:off + size] != current[off:off + size]:
+            out.append((base + off, image[off:off + size]))
+        off += size
+    return out
+
+
+def eeprom_page_checksum_ok(eeprom: bytes, page: int) -> bool:
+    """Bytes 14-15 (LE) = -(sum of bytes 0-13 + page index), or that plus 1
+    on pages whose descriptor has bit 6 set (the sum is taken minus 1)
+    (NefMoto docs/ME7-eeprom-checksum.md).  Bench 4B0906018CM: page 30 uses
+    the plain form, page 31 the +1 form.  Without the descriptor table either
+    form counts as valid."""
+    p = eeprom[page * EE_PAGE:page * EE_PAGE + EE_PAGE]
+    plain = (-(sum(p[:14]) + page)) & 0xFFFF
+    return (p[14] | p[15] << 8) in (plain, (plain + 1) & 0xFFFF)

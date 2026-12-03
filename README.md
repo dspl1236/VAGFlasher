@@ -120,6 +120,15 @@ Use `--layout 29F800BT` for a top-boot chip and `--layout 29F800` for a
 uniform one; a wrong layout fails at the erase of the small sectors and the
 tool says so before anything else is touched.
 
+**Checksum gate.** Before anything connects, the file's ME7 checksums are
+verified: the main checksum, the multipoint block sums and, where the image
+has one, the main CRC32 (ported from MESevenTool, which ports ME7RomTool's
+`fixsums.c` and ME7Sum; checked byte for byte against `me7sum`). A file that
+does not verify is refused. `--fix-checksums` corrects them, saves
+`<name>.csfixed.bin` next to the input (the input is never changed) and
+flashes that; `--ignore-checksums` skips the check. `--dry-run` shows the
+result.
+
 **Safety gates.** The file must be exactly 1 MB (512 KB files are calibration
 extracts and are refused, even in `--dry-run`). The ECU's part number (ident
 0x87) must match a part number found in the file; `--force` overrides that
@@ -194,7 +203,26 @@ vagflasher bsl read --port /dev/ttyUSB0 --what eeprom  --output eeprom.bin   # 5
   number and software version in it are those of the file flashed over the
   K-line. Other ME7.5 builds are assumed to wire the EEPROM the same way
   (**unverified**).
-* Read-only: the only writes are to on-chip SFRs and internal RAM. No erase,
+* `vagflasher bsl write FILE` writes in boot mode, no KWP2000 login: checksum
+  gate as for `flash`, then it reads the whole flash and saves it as a backup,
+  checks the part number (`--force` to override), and erases, programs and
+  read-back verifies only the sectors that differ. The flash stage uses the
+  AM29F800 word-mode command cycles the Bosch programming kernel uses
+  (AA to 0x80AAAA, 55 to 0x805554). Bench, 4B0906018CM: sector 0x810000
+  (63 KB of code) erased in 0.4 s, programmed in 9.2 s at 125000 baud, read
+  back identical; 0x8F0000 likewise. Full round trip with `bsl write`: stock
+  -> Unitronic Stage 2 file (6 of 19 sectors, 2 min 36 s including the 1 MB
+  backup read; the ECU then booted and answered identify) -> stock again; each
+  backup equalled the previous file byte for byte.
+* `vagflasher bsl write-eeprom FILE` writes a 512 B 95040 image: it saves the
+  current EEPROM as a backup, refuses a file whose page checksum fails on a
+  page where the ECU's copy passes (`--force` to override), writes only the
+  16-byte pages that differ (WREN, WRITE `02`/`0A`, WIP poll; refused if the
+  block-protect bits are set) and reads back. Bench, 4B0906018CM: page 31
+  changed, verified and restored to the original byte for byte; about 17 s per
+  run, mostly the 512 B read-back. The EEPROM holds immobilizer and adaptation
+  data: keep the backup.
+* `bsl read` is read-only: its only writes are to on-chip SFRs and internal RAM. No erase,
   no programming. ME7.1.1 boards with an ST10F275 are not covered.
 
 ## ME17 notes

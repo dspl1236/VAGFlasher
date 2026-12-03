@@ -139,7 +139,19 @@ class FakeBSL:
                 self.state = "cmd"
             return
         self.buf.append(b)
-        if len(self.buf) < 6:
+        if self.buf[0] == bsl.CMD_ERASE and len(self.buf) == 4:
+            _, seg, hi, lo = self.buf
+            self.buf.clear()
+            return self._erase(seg << 16 | hi << 8 | lo)
+        if self.buf[0] == bsl.CMD_PROGRAM and len(self.buf) >= 6:
+            n = self.buf[4] << 8 | self.buf[5]
+            if len(self.buf) < 6 + n:
+                return
+            _, seg, hi, lo = self.buf[:4]
+            data = bytes(self.buf[6:6 + n])
+            self.buf.clear()
+            return self._program(seg << 16 | hi << 8 | lo, data)
+        if self.buf[0] in (bsl.CMD_ERASE, bsl.CMD_PROGRAM) or len(self.buf) < 6:
             return
         cmd, seg, hi, lo, x, y = self.buf
         self.buf.clear()
@@ -159,13 +171,56 @@ class FakeBSL:
                 self._ssc(x)
             self._answer(b"W")
 
+    # AM29F800BB: erase sets a whole sector to FF, program can only clear bits
+    flash_fail = False
+
+    def _sector(self, addr):
+        off = addr - 0x800000
+        for start, size in ((0, 0x4000), (0x4000, 0x2000), (0x6000, 0x2000), (0x8000, 0x8000)):
+            if start <= off < start + size:
+                return 0x800000 + start, size
+        return 0x800000 + (off & ~0xFFFF), 0x10000
+
+    def _erase(self, addr):
+        if self.flash_fail:
+            return self._answer(bytes([bsl.ACK_FAIL]))
+        start, size = self._sector(addr)
+        for a in range(start, start + size):
+            self.mem.pop(a, None)                         # unset = FF
+        self.erased = getattr(self, "erased", []) + [start]
+        self._answer(bytes([bsl.CMD_ERASE]))
+
+    def _program(self, addr, data):
+        if self.flash_fail:
+            return self._answer(bytes([bsl.ACK_FAIL]))
+        for i, v in enumerate(data):
+            a = addr + i
+            self.mem[a] = self.mem.get(a, 0xFF) & v
+        self.programmed = getattr(self, "programmed", []) + [(addr, len(data))]
+        self._answer(bytes([bsl.CMD_PROGRAM]))
+
     # SSC + 95040: a READ (03h / 0Bh) streams from the address sent
     eeprom = bytes((i * 7 + 3) & 0xFF for i in range(512))
 
+    ee_status = 0x00                  # BP bits for tests
+
     def _ee_cs(self):
         selected = (self.word(bsl.P4) >> 7) & 1 == 0 and (self.word(bsl.DP4) >> 7) & 1
-        if selected and not getattr(self, "_ee_sel", False):
+        was = getattr(self, "_ee_sel", False)
+        if selected and not was:
             self._ee_seq = []
+        if was and not selected:                       # rising CS: complete the instruction
+            seq = self._ee_seq
+            if seq[:1] == [bsl.EE_WREN]:
+                self._wel = True
+            elif seq and seq[0] & 0xF7 == bsl.EE_WRITE and getattr(self, "_wel", False):
+                if not isinstance(self.eeprom, bytearray):
+                    self.eeprom = bytearray(self.eeprom)
+                a = ((seq[0] >> 3) & 1) << 8 | seq[1]
+                for i, v in enumerate(seq[2:]):
+                    self.eeprom[(a & ~0xF) | ((a + i) & 0xF)] = v     # wraps inside the page
+                self.ee_pages = getattr(self, "ee_pages", []) + [a // 16]
+                self._wel = False
         self._ee_sel = bool(selected)
 
     def _ssc(self, out):
@@ -173,7 +228,9 @@ class FakeBSL:
         resp = 0xFF
         if enabled and getattr(self, "_ee_sel", False):
             seq = self._ee_seq
-            if len(seq) >= 2 and seq[0] & 0xF7 == bsl.EE_READ:
+            if seq[:1] == [bsl.EE_RDSR]:
+                resp = self.ee_status | (bsl.EE_WEL if getattr(self, "_wel", False) else 0)
+            elif len(seq) >= 2 and seq[0] & 0xF7 == bsl.EE_READ:
                 a = (((seq[0] >> 3) & 1) << 8 | seq[1]) + len(seq) - 2
                 resp = self.eeprom[a & 0x1FF]
             seq.append(out)
@@ -281,3 +338,185 @@ def test_programming_record_decode():
     ee[0x1E0:0x1F0] = page
     ee[0x1F0:0x200] = page[:8] + b"\x80" + page[9:]
     assert bsl.programming_record(bytes(ee)) == [(30, "VAGFLA", False), (31, "VAGFLA", True)]
+
+
+# ── flash stage: erase / program ──────────────────────────────────────────
+def test_flash_stage_built_only_on_request():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect()
+    assert ldr.stage2 == STAGE2 and not ldr.flash_stage
+    with pytest.raises(bsl.BSLError, match="flash=True"):
+        ldr.erase_sector(0x8F0000)
+
+
+def test_flash_stage_fits_internal_ram():
+    st = bsl.build_stage2(flash=True)
+    assert st[:4] == STAGE2[:4]                          # same entry code
+    assert bsl.STAGE2_ORG + len(st) <= 0xFE00            # C167CR IRAM ends at FDFFh
+    assert bsl.PROG_BUF + bsl.PROG_CHUNK <= bsl.STAGE1_ORG
+
+
+def test_flash_stage_uses_bosch_unlock_cycles():
+    st = bsl.build_stage2(flash=True)
+    for imm in (0xAAAA, 0x5554, 0x0080):                  # MOV Rn,#imm in the stage
+        assert any(st[i] == 0xE6 and st[i + 2:i + 4] == imm.to_bytes(2, "little")
+                   for i in range(0, len(st) - 3, 2)), hex(imm)
+
+
+def test_write_sector_round_trip():
+    fake = FakeBSL()
+    fake.mem.update({0x8F0000 + i: 0x00 for i in range(16)})     # old content
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    data = bytes((i * 13) & 0xFF for i in range(0x10000))
+    ldr.write_sector(0x8F0000, data)
+    assert fake.erased == [0x8F0000]
+    assert ldr.read(0x8F0000, 0x10000) == data
+    assert all(n <= bsl.PROG_CHUNK for _a, n in fake.programmed)
+
+
+def test_program_skips_erased_chunks():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    ldr.program(0x8F0000, bytes([0xFF]) * 0x400 + bytes([0x12, 0x34]) + bytes([0xFF]) * 0x3FE)
+    assert fake.programmed == [(0x8F0400, bsl.PROG_CHUNK)]
+
+
+def test_flash_failure_reported():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    fake.flash_fail = True
+    with pytest.raises(bsl.BSLError, match="DQ5"):
+        ldr.erase_sector(0x8F0000)
+    with pytest.raises(bsl.BSLError, match="DQ5"):
+        ldr.program(0x8F0000, bytes(2))
+
+
+def test_program_alignment():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    with pytest.raises(ValueError):
+        ldr.program(0x8F0001, bytes(2))
+
+
+def _image(pn: bytes, marker: int) -> bytes:
+    from tests.synthetic_rom import make_rom_with_checksum
+    d = bytearray(b"\xff" * 0x100000)
+    d[0x1000:0x1000 + len(pn)] = pn
+    d[0x20000:0x20010] = bytes([marker]) * 16           # one 64 KB sector differs per marker
+    return bytes(make_rom_with_checksum(data=d).data)
+
+
+def _bsl_write(monkeypatch, tmp_path, ecu_image, file_image, *extra):
+    import serial
+    from click.testing import CliRunner
+
+    from vagflasher.cli import main
+
+    fake = FakeBSL()
+    fake.mem.update({0x800000 + i: v for i, v in enumerate(ecu_image) if v != 0xFF})
+    fake.close = lambda: None
+    monkeypatch.setattr(serial, "Serial", lambda *a, **k: fake)
+    f = tmp_path / "new.bin"
+    f.write_bytes(file_image)
+    r = CliRunner().invoke(main, ["bsl", "write", "--port", "X", "--baud", "9600",
+                                  "--backup", str(tmp_path / "bak.bin"), *extra, str(f)])
+    return fake, r
+
+
+def test_cli_bsl_write_only_changed_sectors(monkeypatch, tmp_path):
+    old, new = _image(b"4B0906018CM", 0x11), _image(b"4B0906018CM", 0x22)
+    fake, r = _bsl_write(monkeypatch, tmp_path, old, new)
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "bak.bin").read_bytes() == old
+    assert 0x820000 in fake.erased and 0x800000 not in fake.erased
+    assert bytes(fake.mem.get(0x800000 + i, 0xFF) for i in range(0x100000)) == new
+
+
+def test_cli_bsl_write_part_number_mismatch(monkeypatch, tmp_path):
+    fake, r = _bsl_write(monkeypatch, tmp_path, _image(b"4B0906018CM", 1), _image(b"8D0907551M", 2))
+    assert r.exit_code != 0 and "part numbers differ" in r.output
+    assert not getattr(fake, "erased", [])
+    assert (tmp_path / "bak.bin").exists()
+
+
+# ── EEPROM write ──────────────────────────────────────────────────────────
+def _with_checksums(img: bytearray) -> bytes:
+    for p in range(32):
+        v = (-(sum(img[p * 16:p * 16 + 14]) + p)) & 0xFFFF
+        img[p * 16 + 14], img[p * 16 + 15] = v & 0xFF, v >> 8
+    return bytes(img)
+
+
+def test_write_eeprom_only_changed_pages():
+    fake = FakeBSL()
+    fake.eeprom = bytearray(_with_checksums(bytearray(512)))
+    ldr = connected(fake)
+    ldr.eeprom_init()
+    new = bytearray(fake.eeprom)
+    new[0x12] = 0x02
+    new[0x1E5] = 0x41
+    new = _with_checksums(new)
+    assert ldr.write_eeprom(new) == 2
+    assert fake.ee_pages == [1, 30] and bytes(fake.eeprom) == new
+
+
+def test_write_eeprom_refuses_block_protection():
+    fake = FakeBSL()
+    fake.ee_status = 0x04
+    ldr = connected(fake)
+    ldr.eeprom_init()
+    with pytest.raises(bsl.BSLError, match="block protection"):
+        ldr.write_eeprom(bytes(512))
+
+
+def test_page_checksum_rule_on_bench_page():
+    page30 = bytes.fromhex("01 02 56 41 47 46 4c 41 00 63 47 01 00 00 83 fd")   # 4B0906018CM
+    img = bytearray(512)
+    img[0x1E0:0x1F0] = page30
+    assert bsl.eeprom_page_checksum_ok(bytes(img), 30)
+    # page 31 on the same ECU (byte 11 = 00) is stored with the descriptor-bit-6 form (+1)
+    img[0x1F0:0x200] = bytes.fromhex("01 02 56 41 47 46 4c 41 00 63 47 00 00 00 84 fd")
+    assert bsl.eeprom_page_checksum_ok(bytes(img), 31)
+    img[0x1FE] = 0x85
+    assert not bsl.eeprom_page_checksum_ok(bytes(img), 31)
+
+
+def _write_eeprom_cli(monkeypatch, tmp_path, ecu, new, *extra):
+    import serial
+    from click.testing import CliRunner
+
+    from vagflasher.cli import main
+
+    fake = FakeBSL()
+    fake.eeprom = bytearray(ecu)
+    fake.close = lambda: None
+    monkeypatch.setattr(serial, "Serial", lambda *a, **k: fake)
+    f = tmp_path / "new.epr"
+    f.write_bytes(new)
+    r = CliRunner().invoke(main, ["bsl", "write-eeprom", "--port", "X", "--baud", "9600",
+                                  "--backup", str(tmp_path / "bak.epr"), *extra, str(f)])
+    return fake, r
+
+
+def test_cli_write_eeprom(monkeypatch, tmp_path):
+    ecu = _with_checksums(bytearray(512))
+    new = bytearray(ecu)
+    new[0x22] = 0x02
+    new = _with_checksums(new)
+    fake, r = _write_eeprom_cli(monkeypatch, tmp_path, ecu, new)
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "bak.epr").read_bytes() == ecu and bytes(fake.eeprom) == new
+
+
+def test_cli_write_eeprom_refuses_broken_page_checksum(monkeypatch, tmp_path):
+    ecu = _with_checksums(bytearray(512))
+    new = bytearray(ecu)
+    new[0x22] = 0x02                                       # edited without fixing the checksum
+    fake, r = _write_eeprom_cli(monkeypatch, tmp_path, ecu, bytes(new))
+    assert r.exit_code != 0 and "page(s) [2]" in r.output
+    assert bytes(fake.eeprom) == ecu
