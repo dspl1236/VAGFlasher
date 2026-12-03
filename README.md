@@ -108,7 +108,8 @@ cycle → `identify` again. Then a modified file.
 
 **What the tool does** (the VAG KWP2000 flash procedure as the ECU implements it):
 fast init on the physical targets 0x10, 0x01, 0x11 (or `--init slow` for
-5-baud init at 0x11); ReadEcuIdentification 0x87/0x88/0x89/0x94/0x9B/0x9C;
+5-baud init, by default at 0x01 then 0x11: ME7 images answer KWP2000 at one or
+the other, and the 5-baud address goes out as 8N1); ReadEcuIdentification 0x87/0x88/0x89/0x94/0x9B/0x9C;
 SecurityAccess 0x27 in the standard session; StartDiagnosticSession 0x85
 (programming) at 10400 baud; SecurityAccess again in the programming kernel;
 per sector EraseFlash (0x31 0xC4) → RequestDownload (0x34) → TransferData

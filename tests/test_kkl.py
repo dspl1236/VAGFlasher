@@ -53,8 +53,10 @@ class FakeSerial:
         if len(self.break_log) >= 11 and not v and self.break_log[-11:] == self._slow_pattern():
             self._deferred = b"\x55" + self.slow_keys
 
-    def _slow_pattern(self):
-        addr = 0x11
+    wake_address = 0x11
+
+    def _slow_pattern(self, addr=None):
+        addr = self.wake_address if addr is None else addr
         bits = [(addr >> i) & 1 for i in range(8)]       # 8N1: bit 7 = 0, no parity bit
         return [lvl == 0 for lvl in [0] + bits + [1]] + [False]
 
@@ -307,7 +309,7 @@ class TestSlowInit:
 
     def test_five_baud_kwp2000(self, fake):
         ports = fake()
-        iface = KKLInterface("COMX", init="slow")
+        iface = KKLInterface("COMX", init="slow", slow_address=0x11)
         run(iface.open())
         try:
             assert iface.ecu_address == 0x11 and iface.key_bytes == bytes([0xEF, 0x8F])
@@ -315,10 +317,42 @@ class TestSlowInit:
         finally:
             run(iface.close())
 
+    def test_auto_tries_01_then_11(self, fake, monkeypatch):
+        monkeypatch.setattr(kklmod, "SLOW_RETRY_GAP_S", 0)
+        ports = fake()                                       # answers only at 0x11
+        iface = KKLInterface("COMX", init="slow")
+        run(iface.open())
+        try:
+            assert iface.ecu_address == 0x11
+            log = ports[0].break_log
+            assert log[:11] == ports[0]._slow_pattern(0x01)
+            assert log[11:22] == ports[0]._slow_pattern(0x11)
+        finally:
+            run(iface.close())
+
+    def test_auto_stops_at_01_when_it_answers(self, fake, monkeypatch):
+        monkeypatch.setattr(FakeSerial, "wake_address", 0x01)   # 4B0906018CM shape
+        ports = fake()
+        iface = KKLInterface("COMX", init="slow")
+        run(iface.open())
+        try:
+            assert iface.ecu_address == 0x01
+            assert len(ports[0].break_log) == 11
+        finally:
+            run(iface.close())
+
+    def test_auto_reports_both_addresses(self, fake, monkeypatch):
+        monkeypatch.setattr(kklmod, "SLOW_RETRY_GAP_S", 0)
+        monkeypatch.setattr(FakeSerial, "wake_address", 0x33)    # answers neither
+        fake()
+        iface = KKLInterface("COMX", init="slow")
+        with pytest.raises(KKLError, match="0x01.*0x11"):
+            run(iface.open())
+
     def test_five_baud_address_is_8n1(self, fake):
         # ME7 ignores parity and compares 8 bits: 0x11 must not go out as 0x91
         ports = fake()
-        iface = KKLInterface("COMX", init="slow")
+        iface = KKLInterface("COMX", init="slow", slow_address=0x11)
         run(iface.open())
         try:
             low = ports[0].break_log[:10]                 # start + 8 data + stop
