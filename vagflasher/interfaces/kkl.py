@@ -10,7 +10,10 @@ device or the Cerberus K-line head does in hardware:
     3-byte physical header.  Header targets are tried in order
     (``kwp.FASTINIT_PHYSICAL_TARGETS``: 0x10, 0x01, 0x11).
   * 5-baud slow init as the alternative: the address is bit-banged with the
-    break at 200 ms per bit (7 data bits, odd parity), the ECU answers
+    break at 200 ms per bit as 8N1 (8 data bits, bit 7 = 0, no parity bit:
+    the ME7 5-baud receiver compares the whole byte with its address table
+    and ignores parity, so 7O1 would send 0x11 as 0x91, which never matches;
+    NefMoto/NefMotoOpenSource issue #125, docs/KWP2000.md), the ECU answers
     ``55 KB1 KB2``, the tester returns ``~KB2`` after W4 and the ECU may echo
     the inverted address.  KWP1281 key bytes (01 8A) are refused: this
     interface speaks KWP2000 only.
@@ -228,12 +231,13 @@ class KKLInterface(BaseInterface):
 
     def _slow_init(self, address: int) -> bytes:
         ser = self._require()
-        bits = [(address >> i) & 1 for i in range(7)]
-        parity = 1 - (sum(bits) & 1)
+        if not 0 <= address <= 0x7F:
+            raise KKLError(f"KKL: 5-baud address 0x{address:02X} out of range (0x00-0x7F)")
+        bits = [(address >> i) & 1 for i in range(8)]  # 8N1, LSB first; bit 7 is 0
         time.sleep(W5_IDLE_S)
         ser.reset_input_buffer()
         self._pending = b""
-        for level in [0] + bits + [parity] + [1]:
+        for level in [0] + bits + [1]:
             ser.break_condition = (level == 0)
             time.sleep(SLOW_BIT_S)
         ser.break_condition = False
