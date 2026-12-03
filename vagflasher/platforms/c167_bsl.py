@@ -24,10 +24,21 @@ Reading the external flash needs the bus registers set first: in BSL mode the
 external bus is off.  ``ME75_BUS_CONFIG`` is the Bosch startup sequence from
 the mask ROM (offset 0x6474 of the 4B0906018CM / 06A906032 mask ROM).
 
-Bench, 2026-12-03, FT232R KKL on a 4B0906018CM (Infineon B59233 C167):
-ID ``C5`` at 9600 baud; S0BG=0038h after autobaud; the 32 KB mask ROM read
-matched the KTAG ``.MPC`` and the full 1 MB flash read matched the file
-flashed over the K-line byte for byte (about 71 s per 64 KB at 9600).
+Link speed: async baud = f_CPU / (32 * (S0BG + 1)) (C167CR UM ch. 11,
+S0BRS=0).  Reading S0BG returns the running baud timer, not the reload value,
+so the rate the BSL chose cannot be read back; ``set_baud`` computes S0BG from
+the CPU clock instead.
+
+Bench, 2026-12-03/04, FT232R KKL on a 4B0906018CM (Infineon B59233 C167):
+
+  * ID ``C5`` at 9600 baud; the 32 KB mask ROM read matched the KTAG ``.MPC``
+    and the full 1 MB flash read matched the file flashed over the K-line byte
+    for byte (about 71 s per 64 KB at 9600).
+  * f_CPU = 24 MHz, measured: S0BG=0012h answered at 38400 (24 MHz / 32 / 19
+    = 39474), S0BG=12 at 57600, S0BG=5 at 125000 (exact).  The mask ROM read
+    right at each: 41 s at 9600, 7.2 s at 57600, 4.2 s at 125000.
+  * At 250000 the cable's own echo is already corrupt: this cable's limit is
+    between 125000 and 250000.
 
 Nothing here erases or programs the flash.  The only writes are to on-chip
 SFRs (bus configuration, S0BG) and internal RAM.
@@ -51,6 +62,8 @@ STAGE1_ORG = 0xFA40     # BSL load address (UM ch. 14)
 STAGE2_ORG = 0xFA60
 
 BSL_BAUD = 9600
+ME75_FCPU = 24_000_000  # measured on the 4B0906018CM bench (see above)
+BAUD_TOLERANCE = 0.01   # max ECU-vs-host rate error accepted by set_baud
 BSL_IDS = {0xC5: "C167 derivative"}          # UM ch. 14; C5 measured on the bench
 
 CMD_READ = 0x52         # 'R'
@@ -155,22 +168,24 @@ def build_stage1(stage2_len: int) -> bytes:
     return b
 
 
-def baud_plan(bsl_s0bg: int, target: int, bsl_baud: int = BSL_BAUD) -> tuple[int, int]:
-    """New S0BG and the host baud it gives, scaled from the BSL's own setting.
+def baud_plan(target: int, fcpu: int = ME75_FCPU) -> tuple[int, int]:
+    """S0BG for ``target`` baud and the rate the ECU will actually run at.
 
-    Async mode baud is f_CPU / (32 * (S0BG + 1)) (C167CR UM ch. 11, S0BRS=0),
-    so the ratio to the rate the BSL autobauded to is exact without knowing
-    the clock: host = bsl_baud * (bsl_s0bg + 1) / (new + 1).
+    Async mode: baud = f_CPU / (32 * (S0BG + 1)) (C167CR UM ch. 11, S0BRS=0).
+    Raises ValueError when the nearest S0BG is more than 1 % off ``target``.
     """
-    new = max(0, round((bsl_s0bg + 1) * bsl_baud / target) - 1)
-    return new, round(bsl_baud * (bsl_s0bg + 1) / (new + 1))
+    bg = max(0, min(0x1FFF, round(fcpu / (32 * target)) - 1))
+    actual = fcpu / (32 * (bg + 1))
+    if abs(actual - target) / target > BAUD_TOLERANCE:
+        raise ValueError(f"{target} baud: nearest S0BG={bg} gives {actual:.0f} "
+                         f"at f_CPU {fcpu / 1e6:g} MHz (more than 1 % off)")
+    return bg, round(actual)
 
 
 # ── host side ─────────────────────────────────────────────────────────────
 @dataclass
 class BSLInfo:
     chip_id: int
-    s0bg: int
 
 
 class C167BootLoader:
@@ -222,9 +237,8 @@ class C167BootLoader:
         back = self.read(STAGE1_ORG, 32)
         if back != self.stage1:
             raise BSLError(f"stage 1 read back wrong: {back.hex(' ')}")
-        bg = self.read_word(S0BG)
-        self.info = BSLInfo(r[1], bg)
-        self.log(f"loader running, S0BG={bg:04X}")
+        self.info = BSLInfo(r[1])
+        self.log("loader running")
         return self.info
 
     # stage-2 commands
@@ -269,7 +283,7 @@ class C167BootLoader:
                 raise BSLError(f"{name} ({reg:04X}) <- {val:04X} reads back {got:04X}")
             self.log(f"{name} = {val:04X}")
 
-    def set_baud(self, target: int) -> int:
+    def set_baud(self, target: int, fcpu: int = ME75_FCPU) -> int:
         """Raise the link speed; returns the host baud now in use.
 
         Writes S0BG through stage 2 (its ``W`` ack goes out at the new rate
@@ -279,22 +293,19 @@ class C167BootLoader:
         """
         if self.info is None:
             raise BSLError("connect() first")
-        new_bg, host = baud_plan(self.info.s0bg, target)
-        if new_bg == self.info.s0bg:
-            return self.port.baudrate
+        bg, _actual = baud_plan(target, fcpu)
         self._send(bytes([CMD_WRITE, S0BG >> 16, (S0BG >> 8) & 0xFF, S0BG & 0xFF,
-                          new_bg & 0xFF, new_bg >> 8]))
+                          bg & 0xFF, bg >> 8]))
         time.sleep(0.05)
-        self.port.baudrate = host
+        self.port.baudrate = target
         time.sleep(0.05)
         self.port.reset_input_buffer()
         try:
             back = self.read(STAGE1_ORG, 32)
         except BSLError as e:
-            raise BSLError(f"no link after S0BG={new_bg:04X} at {host} baud ({e}); "
+            raise BSLError(f"no link after S0BG={bg} at {target} baud ({e}); "
                            "power-cycle into boot mode and use a lower --baud") from e
         if back != self.stage1:
-            raise BSLError(f"link at {host} baud reads garbage; power-cycle into boot mode")
-        self.info = BSLInfo(self.info.chip_id, new_bg)
-        self.log(f"S0BG={new_bg:04X}, host at {host} baud")
-        return host
+            raise BSLError(f"link at {target} baud reads garbage; power-cycle into boot mode")
+        self.log(f"S0BG={bg}, link at {target} baud")
+        return target

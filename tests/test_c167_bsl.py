@@ -65,20 +65,24 @@ def test_range_and_operand_checks():
         A.mov_imm(16, 0)
 
 
-def test_baud_plan_is_exact_for_divisors():
-    # BSL at 9600 with S0BG=0x38 (bench): (0x38+1) = 57 = 3 * 19
-    assert bsl.baud_plan(0x38, 28800) == (18, 28800)
-    assert bsl.baud_plan(0x38, 182400) == (2, 182400)
-    assert bsl.baud_plan(0x38, 9600) == (0x38, 9600)
-    new, host = bsl.baud_plan(0x38, 57600)
-    assert host == round(9600 * 57 / (new + 1))
+def test_baud_plan_from_measured_clock():
+    # bench 4B0906018CM, f_CPU 24 MHz: these S0BG values were used on the wire
+    assert bsl.baud_plan(57600) == (12, 57692)
+    assert bsl.baud_plan(125000) == (5, 125000)
+    assert bsl.baud_plan(250000) == (2, 250000)
+    assert bsl.baud_plan(9600) == (77, 9615)
+
+
+def test_baud_plan_refuses_inexact_rates():
+    with pytest.raises(ValueError, match="1 %"):
+        bsl.baud_plan(115200)          # nearest S0BG=6 gives 107143
 
 
 # ── fake ECU ──────────────────────────────────────────────────────────────
 class FakeBSL:
     """BSL + stage 2 behind a K-line: echoes host bytes, answers at its baud."""
 
-    def __init__(self, chip_id=0xC5, s0bg=0x38, mem=None, deaf=False):
+    def __init__(self, chip_id=0xC5, s0bg=77, mem=None, deaf=False):
         self.baudrate = 9600
         self.chip_id, self.s0bg, self.deaf = chip_id, s0bg, deaf
         self.mem = mem if mem is not None else {}
@@ -87,10 +91,13 @@ class FakeBSL:
         self.stage2_len = None
 
     def _ecu_baud(self):
-        return round(9600 * (0x38 + 1) / (self.s0bg + 1))
+        return 24_000_000 / (32 * (self.s0bg + 1))
+
+    def _in_step(self):
+        return abs(self.baudrate - self._ecu_baud()) / self.baudrate < 0.03
 
     def _answer(self, data: bytes):
-        if self.baudrate != self._ecu_baud():
+        if not self._in_step():
             data = bytes(len(data))     # wrong rate: framing garbage
         self.out += data
 
@@ -104,7 +111,7 @@ class FakeBSL:
 
     def write(self, data: bytes):
         for b in data:
-            if self.baudrate == self._ecu_baud():
+            if self._in_step():
                 self.out.append(b)                    # K-line echo of host TX
             self._byte(b)
 
@@ -153,8 +160,6 @@ class FakeBSL:
 
 
 def connected(fake):
-    fake.mem.setdefault(bsl.S0BG, 0x38)
-    fake.mem.setdefault(bsl.S0BG + 1, 0x00)
     ldr = bsl.C167BootLoader(fake)
     ldr.connect()
     return ldr
@@ -163,7 +168,7 @@ def connected(fake):
 def test_connect_loads_both_stages():
     fake = FakeBSL()
     ldr = connected(fake)
-    assert ldr.info == bsl.BSLInfo(0xC5, 0x38)
+    assert ldr.info == bsl.BSLInfo(0xC5)
     assert bytes(fake.mem[0xFA40 + i] for i in range(32)) == STAGE1
     assert bytes(fake.mem[0xFA60 + i] for i in range(len(STAGE2))) == STAGE2
 
@@ -197,8 +202,8 @@ def test_configure_bus_writes_and_checks():
 def test_set_baud_switches_both_ends():
     fake = FakeBSL()
     ldr = connected(fake)
-    assert ldr.set_baud(28800) == 28800
-    assert fake.s0bg == 18 and fake.baudrate == 28800
+    assert ldr.set_baud(125000) == 125000
+    assert fake.s0bg == 5 and fake.baudrate == 125000
     fake.mem[0x800000] = 0xFA
     assert ldr.read(0x800000, 1) == b"\xfa"
 
@@ -206,9 +211,9 @@ def test_set_baud_switches_both_ends():
 def test_set_baud_reports_lost_link(monkeypatch):
     fake = FakeBSL()
     ldr = connected(fake)
-    monkeypatch.setattr(bsl, "baud_plan", lambda bg, t: (18, 30000))   # host misses the ECU rate
+    monkeypatch.setattr(bsl, "baud_plan", lambda t, f=0: (18, t))   # ECU lands at ~39 k
     with pytest.raises(bsl.BSLError, match="power-cycle"):
-        ldr.set_baud(28800)
+        ldr.set_baud(125000)
 
 
 def test_cli_reads_maskrom_range(monkeypatch, tmp_path):
@@ -218,7 +223,6 @@ def test_cli_reads_maskrom_range(monkeypatch, tmp_path):
     from vagflasher.cli import main
 
     fake = FakeBSL()
-    fake.mem[bsl.S0BG], fake.mem[bsl.S0BG + 1] = 0x38, 0x00
     for i in range(16):
         fake.mem[i] = 0xA0 + i
     fake.close = lambda: None

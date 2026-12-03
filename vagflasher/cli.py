@@ -405,7 +405,7 @@ def bsl():
 @click.option("--address", default=None, help="--what range: start address (hex)")
 @click.option("--size",    default=None, help="--what range: size (hex)")
 @click.option("--baud",   default=9600, show_default=True, type=int,
-              help="Link speed after loading (scaled S0BG; 9600 keeps the BSL rate)")
+              help="Link speed after loading, from f_CPU 24 MHz (ME7.5); 125000 measured on an FT232R KKL")
 @click.option("--output", required=True, help="Output .bin path")
 def bsl_read(port, what, address, size, baud, output):
     """Read the flash or mask ROM through the bootstrap loader."""
@@ -432,6 +432,10 @@ def bsl_read(port, what, address, size, baud, output):
         ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
         ldr.connect()
         if baud != B.BSL_BAUD:
+            try:
+                B.baud_plan(baud)
+            except ValueError as e:
+                raise click.UsageError(str(e)) from e
             ldr.set_baud(baud)
         if addr >= 0x10000:                   # outside internal ROM/RAM/SFRs: external bus
             ldr.configure_bus()
@@ -449,4 +453,4 @@ def bsl_read(port, what, address, size, baud, output):
     finally:
         ser.close()
     Path(output).write_bytes(data)
-    console.print(f"[green]✓ {output} ({len(data):,} bytes)[/green]")
+    console.print(f"[green]Wrote {output} ({len(data):,} bytes)[/green]")

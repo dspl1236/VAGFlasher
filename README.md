@@ -168,10 +168,13 @@ vagflasher bsl read --port /dev/ttyUSB0 --what maskrom --output maskrom.bin  # 3
   byte `C5` at 9600 baud; the mask ROM matched the KTAG `.MPC` and the full
   1 MB flash matched the file flashed over the K-line. About 71 s per 64 KB
   (19 minutes for 1 MB) at 9600.
-* `--baud` raises the link after loading by scaling S0BG from the value the
-  loader autobauded to (exact ratios: 28800, 182400, ...). Whether the ECU's
-  K-line transceiver and the cable keep up is per setup; if the link is lost,
-  power-cycle into boot mode and use a lower rate.
+* `--baud` raises the link after loading: S0BG is computed from the CPU clock
+  (async baud = f_CPU / (32 × (S0BG+1)), C167CR UM ch. 11). f_CPU is **24 MHz,
+  measured** on the 4B0906018CM (S0BG 18/12/5 answered at ~39.5 k, 57600 and
+  125000). The mask ROM read takes 41 s at 9600, 7.2 s at 57600 and 4.2 s at
+  **125000** (about 2¼ minutes for 1 MB). At 250000 the FT232R cable's own echo
+  is corrupt. Rates more than 1 % off a reachable S0BG are refused; if the link
+  is lost, power-cycle into boot mode and use a lower rate.
 * Read-only: the only writes are to on-chip SFRs and internal RAM. No erase,
   no programming. ME7.1.1 boards with an ST10F275 are not covered.
 
