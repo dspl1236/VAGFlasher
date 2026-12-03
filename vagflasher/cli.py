@@ -221,9 +221,13 @@ def identify(ecu, interface, host, dll, init, slow_address, port, cerberus_bus):
 @click.option("--force",    is_flag=True,  help="ME7: flash even if the file's part number differs from the ECU's")
 @click.option("--all-sectors", is_flag=True,
               help="ME7: erase and write every sector, even those the ECU's checksum says already match")
+@click.option("--fix-checksums", is_flag=True,
+              help="ME7: correct the file's checksums before flashing (a corrected copy is saved)")
+@click.option("--ignore-checksums", is_flag=True,
+              help="ME7: flash even if the file's checksums do not verify")
 @click.option("--dry-run",  is_flag=True,  help="Validate the file and show the plan without connecting")
 def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberus_bus, bcb_key, layout, force,
-          all_sectors, dry_run):
+          all_sectors, fix_checksums, ignore_checksums, dry_run):
     """Flash a .bin file to the ECU."""
     family = _ecu_family(ecu)
     if family == "med9":
@@ -235,6 +239,22 @@ def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberu
 
     if family == "me7":
         from vagflasher.platforms import me7
+        if fix_checksums and ignore_checksums:
+            raise click.UsageError("--fix-checksums and --ignore-checksums exclude each other")
+        mode = "fix" if fix_checksums else "ignore" if ignore_checksums else "check"
+        try:
+            me7.validate_rom(data)
+            fixed, report = me7.checksum_gate(data, mode)
+        except me7.ME7FlashError as e:
+            raise click.ClickException(str(e)) from e
+        for line in report:
+            console.print(f"  {line}")
+        if fixed != data:
+            src = Path(bin_file)
+            out = src.with_name(src.stem + ".csfixed" + src.suffix)
+            out.write_bytes(fixed)
+            console.print(f"  Corrected copy saved: {out} (this is what will be flashed)")
+            data = fixed
         try:
             blocks = me7.split_into_sectors(data, layout or me7.DEFAULT_LAYOUT)
         except me7.ME7FlashError as e:

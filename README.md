@@ -120,6 +120,15 @@ Use `--layout 29F800BT` for a top-boot chip and `--layout 29F800` for a
 uniform one; a wrong layout fails at the erase of the small sectors and the
 tool says so before anything else is touched.
 
+**Checksum gate.** Before anything connects, the file's ME7 checksums are
+verified: the main checksum, the multipoint block sums and, where the image
+has one, the main CRC32 (ported from MESevenTool, which ports ME7RomTool's
+`fixsums.c` and ME7Sum; checked byte for byte against `me7sum`). A file that
+does not verify is refused. `--fix-checksums` corrects them, saves
+`<name>.csfixed.bin` next to the input (the input is never changed) and
+flashes that; `--ignore-checksums` skips the check. `--dry-run` shows the
+result.
+
 **Safety gates.** The file must be exactly 1 MB (512 KB files are calibration
 extracts and are refused, even in `--dry-run`). The ECU's part number (ident
 0x87) must match a part number found in the file; `--force` overrides that

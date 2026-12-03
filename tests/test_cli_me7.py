@@ -1,12 +1,15 @@
 """CLI: ME7 wiring, dry run, file-size refusal, interface/platform selection."""
 from click.testing import CliRunner
 
+from tests.synthetic_rom import make_rom_with_checksum
 from vagflasher import cli
 
 
 def write_rom(tmp_path, size, pn=b"8D0907551M"):
     rom = bytearray(b"\xFF" * size)
     rom[0x1000:0x1000 + len(pn)] = pn
+    if size >= 0x40000:
+        make_rom_with_checksum(data=rom)          # valid ME7 checksums: passes the gate
     p = tmp_path / "rom.bin"
     p.write_bytes(rom)
     return str(p)
