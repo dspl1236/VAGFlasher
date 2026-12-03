@@ -55,8 +55,8 @@ class FakeSerial:
 
     def _slow_pattern(self):
         addr = 0x11
-        bits = [(addr >> i) & 1 for i in range(7)]
-        return [lvl == 0 for lvl in [0] + bits + [1 - (sum(bits) & 1)] + [1]] + [False]
+        bits = [(addr >> i) & 1 for i in range(8)]       # 8N1: bit 7 = 0, no parity bit
+        return [lvl == 0 for lvl in [0] + bits + [1]] + [False]
 
     def reset_input_buffer(self):
         self._rx = b""
@@ -314,6 +314,25 @@ class TestSlowInit:
             assert ports[0].break_log[:11] == ports[0]._slow_pattern()
         finally:
             run(iface.close())
+
+    def test_five_baud_address_is_8n1(self, fake):
+        # ME7 ignores parity and compares 8 bits: 0x11 must not go out as 0x91
+        ports = fake()
+        iface = KKLInterface("COMX", init="slow")
+        run(iface.open())
+        try:
+            low = ports[0].break_log[:10]                 # start + 8 data + stop
+            bits = [0 if b else 1 for b in low]
+            assert bits[0] == 0 and bits[9] == 1
+            assert sum(v << i for i, v in enumerate(bits[1:9])) == 0x11
+        finally:
+            run(iface.close())
+
+    def test_five_baud_address_above_7f_refused(self, fake):
+        fake()
+        iface = KKLInterface("COMX", init="slow", slow_address=0x91)
+        with pytest.raises(KKLError, match="out of range"):
+            run(iface.open())
 
     def test_five_baud_kwp1281_refused(self, fake):
         fake(slow_keys=bytes([0x01, 0x8A]))
