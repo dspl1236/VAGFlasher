@@ -119,7 +119,7 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
 # ── Platform factory ──────────────────────────────────────────────────────────
 
 def _make_platform(ecu_name: str, iface, bcb_key: str | None = None,
-                   layout: str | None = None, force: bool = False):
+                   layout: str | None = None, force: bool = False, write_all: bool = False):
     family = _ecu_family(ecu_name)
     if family == "me17":
         from vagflasher.platforms.me17 import ME17Platform
@@ -127,7 +127,8 @@ def _make_platform(ecu_name: str, iface, bcb_key: str | None = None,
     if family == "me7":
         from vagflasher.platforms.me7 import DEFAULT_LAYOUT, ME7Platform
         variant = "me711" if ecu_name.lower() in ("me711", "me7.1.1") else "me7"
-        return ME7Platform(iface, variant=variant, layout=layout or DEFAULT_LAYOUT, force=force)
+        return ME7Platform(iface, variant=variant, layout=layout or DEFAULT_LAYOUT, force=force,
+                           write_all=write_all)
     from vagflasher.platforms.med9 import MED9Platform
     return MED9Platform(iface)
 
@@ -215,9 +216,11 @@ def identify(ecu, interface, host, dll, init, slow_address, port, cerberus_bus):
 @click.option("--bcb-key",  default=None,  help="ME17: override BCB SA2 key")
 @click.option("--layout",   default=None,  help="ME7: flash sector layout 29F800BB (default), 29F800BT, 29F800")
 @click.option("--force",    is_flag=True,  help="ME7: flash even if the file's part number differs from the ECU's")
+@click.option("--all-sectors", is_flag=True,
+              help="ME7: erase and write every sector, even those the ECU's checksum says already match")
 @click.option("--dry-run",  is_flag=True,  help="Validate the file and show the plan without connecting")
 def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberus_bus, bcb_key, layout, force,
-          dry_run):
+          all_sectors, dry_run):
     """Flash a .bin file to the ECU."""
     family = _ecu_family(ecu)
     if family == "med9":
@@ -255,7 +258,8 @@ def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberu
 
     async def _go():
         async with iface:
-            platform = _make_platform(ecu, iface, bcb_key, layout=layout, force=force)
+            platform = _make_platform(ecu, iface, bcb_key, layout=layout, force=force,
+                                      write_all=all_sectors)
             if family == "me7":
                 await platform.flash(blocks, rom=data)
             else:

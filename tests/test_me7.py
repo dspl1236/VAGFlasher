@@ -21,7 +21,10 @@ def make_rom(pn: bytes = PN) -> bytes:
 
 def script_ecu(fake: FakeKLineInterface, *, pn: bytes = PN, session_nrc: int | None = None,
                key_nrc: int | None = None, drop_after_session: bool = False,
-               pending_erase: bool = True, checksum_supported: bool = True) -> FakeKLineInterface:
+               pending_erase: bool = True, checksum_supported: bool = True,
+               matching: tuple[int, ...] = ()) -> FakeKLineInterface:
+    """``matching``: sector addresses whose flash already equals the file, so
+    the 0x31 C5 look-ahead reports a match before anything is written."""
     # identification
     fake.on(bytes([0x1A, 0x87]), positive(0x1A, 0x87, *pn))
     fake.on(bytes([0x1A, 0x88]), positive(0x1A, 0x88, *b"0261207931"))
@@ -51,12 +54,25 @@ def script_ecu(fake: FakeKLineInterface, *, pn: bytes = PN, session_nrc: int | N
         fake.on(bytes([0x33, 0xC4]), [PENDING, positive(0x33, 0xC4, 0x00)])
     else:
         fake.on(bytes([0x33, 0xC4]), positive(0x33, 0xC4, 0x00))
-    fake.on(bytes([0x34]), positive(0x34, 0xFE), prefix=True)
+    state = {"written": set(matching), "last": None}
+
+    def download(req):
+        state["written"].add(int.from_bytes(req[1:4], "big"))
+        return positive(0x34, 0xFE)
+
+    def checksum_start(req):
+        state["last"] = int.from_bytes(req[2:5], "big")
+        return positive(0x31, 0xC5)
+
+    def checksum_result(req):
+        return positive(0x33, 0xC5, 0x00 if state["last"] in state["written"] else 0x01)
+
+    fake.on(bytes([0x34]), download, prefix=True)
     fake.on(bytes([0x36]), positive(0x36), prefix=True)
     fake.on(bytes([0x37]), positive(0x37))
     if checksum_supported:
-        fake.on(bytes([0x31, 0xC5]), positive(0x31, 0xC5), prefix=True)
-        fake.on(bytes([0x33, 0xC5]), positive(0x33, 0xC5, 0x00))
+        fake.on(bytes([0x31, 0xC5]), checksum_start, prefix=True)
+        fake.on(bytes([0x33, 0xC5]), checksum_result)
     else:
         fake.on(bytes([0x31, 0xC5]), negative(0x31, 0x12), prefix=True)
     fake.on(bytes([0x11, 0x01]), positive(0x11, 0x01))
@@ -393,3 +409,43 @@ class TestIdentifySilentOption:
         p = ME7Platform(fake, on_progress=quiet([]))
         with pytest.raises(InterfaceError):
             await p.identify()
+
+
+class TestLookAhead:
+    async def test_matching_sectors_are_skipped(self):
+        boot = (0x800000, 0x804000, 0x806000, 0x808000)
+        fake = script_ecu(FakeKLineInterface(), matching=boot)
+        rom = make_rom()
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        downloads = [int.from_bytes(r[1:4], "big") for r in fake.requests(0x34)]
+        erases = [int.from_bytes(r[2:5], "big") for r in fake.log if r[:2] == bytes([0x31, 0xC4])]
+        assert len(downloads) == 15 and not set(boot) & set(downloads)
+        assert erases == downloads
+        assert sum("unchanged, skipped" in m for m in msgs) == 4
+        assert any("15 sector(s) written, 4 unchanged" in m for m in msgs)
+
+    async def test_all_sectors_writes_matching_ones_too(self):
+        fake = script_ecu(FakeKLineInterface(), matching=(0x800000,))
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]), write_all=True)
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert len(fake.requests(0x34)) == 19
+
+    async def test_look_ahead_refusal_means_write(self):
+        fake = script_ecu(FakeKLineInterface())
+        rule = next(r for r in fake.rules if r.request == bytes([0x31, 0xC5]))
+        start, refused = rule.responses[0], []
+
+        def refuse_first_look_ahead(req):
+            if not refused:
+                refused.append(req)
+                return negative(0x31, 0x22)
+            return start(req)
+
+        rule.responses = [refuse_first_look_ahead]
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert int.from_bytes(fake.requests(0x34)[0][1:4], "big") == 0x800000

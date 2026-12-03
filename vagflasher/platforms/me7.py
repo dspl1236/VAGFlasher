@@ -256,11 +256,13 @@ class ME7Platform:
         layout: str = DEFAULT_LAYOUT,
         force: bool = False,
         on_progress: Callable[[str], None] | None = None,
+        write_all: bool = False,
     ):
         self.iface = interface
         self.variant = variant.lower()
         self.layout = layout
         self.force = force
+        self.write_all = write_all
         self._on_progress = on_progress or (lambda msg: console.print(f"  {msg}"))
         self.identity: ECUIdentity | None = None
         self.max_block_size = kwp.DEFAULT_MAX_BLOCK_SIZE
@@ -498,28 +500,44 @@ class ME7Platform:
         resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
         self._assert_ok(resp, f"RequestTransferExit {label}")
 
-    async def verify_checksum(self, block: FlashBlock) -> bool:
-        """0x31 C5 range checksum; False if the ECU has no checksum routine."""
+    async def sector_checksum(self, block: FlashBlock, *, strict: bool = True) -> bool | None:
+        """Run the ECU's 0x31 C5 range checksum against ``block.data``.
+
+        True: the flash holds exactly this data.  False: it differs.  None:
+        the ECU has no checksum routine.  With ``strict=False`` (the look-ahead
+        before erasing) an unexpected refusal counts as "differs", so the
+        sector is simply written."""
         crc16 = kwp.range_crc32(block.data) & 0xFFFF
         resp = await self._send(kwp.req_validate_flash_checksum(block.address, block.end, crc16),
                                 timeout_ms=10000)
         if not resp.ok:
             if resp.nrc in (NRC.SUB_FUNCTION_NOT_SUPPORTED, NRC.SERVICE_NOT_SUPPORTED):
-                self._log("  ECU has no checksum routine (0xC5); skipping verify.")
-                return False
+                return None
             if resp.nrc != NRC.ROUTINE_NOT_COMPLETE:
+                if not strict:
+                    return False
                 raise ME7FlashError(f"ValidateFlashChecksum failed: NRC {resp.nrc_name()}")
         for _ in range(ERASE_POLL_MAX):
             resp = await self._send(kwp.req_validate_flash_checksum_result(), timeout_ms=10000)
             if resp.ok:
-                if len(resp.data) >= 2 and resp.data[1] == 0:
-                    return True
-                raise ME7FlashError(f"Checksum verify of 0x{block.address:06X} failed: {resp.data.hex()}")
+                return len(resp.data) >= 2 and resp.data[1] == 0
             if resp.nrc in (NRC.ROUTINE_NOT_COMPLETE, NRC.BUSY_REPEAT_REQUEST):
                 await asyncio.sleep(ERASE_POLL_INTERVAL)
                 continue
+            if not strict:
+                return False
             raise ME7FlashError(f"ValidateFlashChecksum result failed: NRC {resp.nrc_name()}")
         raise ME7FlashError("ValidateFlashChecksum did not complete in time")
+
+    async def verify_checksum(self, block: FlashBlock) -> bool:
+        """0x31 C5 range checksum after writing; False if the ECU has no checksum routine."""
+        result = await self.sector_checksum(block)
+        if result is None:
+            self._log("  ECU has no checksum routine (0xC5); skipping verify.")
+            return False
+        if not result:
+            raise ME7FlashError(f"Checksum verify of 0x{block.address:06X} failed")
+        return True
 
     async def ecu_reset(self) -> None:
         try:
@@ -553,8 +571,16 @@ class ME7Platform:
                       TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
                       console=console, transient=True) as progress:
             task = progress.add_task("", total=total)
+            skipped = 0
             for i, block in enumerate(blocks, 1):
                 label = f"sector {i}/{len(blocks)} 0x{block.address:06X} ({block.size // 1024}KB)"
+                # Look ahead: a sector the ECU's checksum routine already
+                # matches against the file is left alone (no erase, no write).
+                if not self.write_all and await self.sector_checksum(block, strict=False):
+                    self._log(f"  {label}: unchanged, skipped.")
+                    skipped += 1
+                    progress.advance(task, block.size)
+                    continue
                 self._log(f"Erasing {label}...")
                 await self.erase(block)
                 await self.request_download(block)
@@ -563,7 +589,8 @@ class ME7Platform:
                     self._log(f"  {label}: written and verified.")
                 else:
                     self._log(f"  {label}: written.")
-        self._log("All sectors written. Resetting ECU.")
+        written = len(blocks) - skipped
+        self._log(f"{written} sector(s) written, {skipped} unchanged. Resetting ECU.")
         await self.ecu_reset()
 
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
