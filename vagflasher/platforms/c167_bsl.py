@@ -110,6 +110,11 @@ ME75_SSCCON = 0x4637
 ME75_SSCBR = 0x000B
 EEPROM_CS_BIT = 7               # P4.7, active low
 EE_READ = 0x03
+EE_WRITE = 0x02         # A8 in bit 3, as READ (ST M95040 datasheet, instruction table)
+EE_WREN = 0x06
+EE_RDSR = 0x05
+EE_WIP, EE_WEL, EE_BP = 0x01, 0x02, 0x0C       # status register bits
+EE_PAGE = 16
 EEPROM_95040_SIZE = 512
 
 # 95040 pages 30 and 31 (16 bytes each): flash tool code at bytes 2..7, the
@@ -487,6 +492,58 @@ class C167BootLoader:
         self.write_word(SSCTB, out)
         return self.read_word(SSCRB) & 0xFF
 
+    def eeprom_status(self) -> int:
+        self._cs(True)
+        try:
+            self.spi_xfer(EE_RDSR)
+            return self.spi_xfer(0xFF)
+        finally:
+            self._cs(False)
+
+    def write_eeprom(self, data: bytes, current: bytes | None = None,
+                     progress: Callable[[int, int], None] | None = None) -> int:
+        """Write the 16-byte pages of ``data`` that differ from ``current``
+        (read first when not given), poll WIP after each, then read back.
+        Returns the number of pages written."""
+        size = len(data)
+        if size % EE_PAGE or size > EEPROM_95040_SIZE:
+            raise ValueError(f"EEPROM image must be whole 16-byte pages, at most {EEPROM_95040_SIZE} B")
+        status = self.eeprom_status()
+        if status & EE_BP:
+            raise BSLError(f"EEPROM block protection set (status {status:02X}); nothing written")
+        if current is None:
+            current = self.read_eeprom(size)
+        pages = [p for p in range(size // EE_PAGE)
+                 if data[p * EE_PAGE:(p + 1) * EE_PAGE] != current[p * EE_PAGE:(p + 1) * EE_PAGE]]
+        for i, page in enumerate(pages, 1):
+            addr = page * EE_PAGE
+            self._cs(True)
+            self.spi_xfer(EE_WREN)
+            self._cs(False)
+            if not self.eeprom_status() & EE_WEL:
+                raise BSLError(f"EEPROM page {page}: write enable did not latch")
+            self._cs(True)
+            try:
+                self.spi_xfer(EE_WRITE | ((addr >> 8) & 1) << 3)
+                self.spi_xfer(addr & 0xFF)
+                for b in data[addr:addr + EE_PAGE]:
+                    self.spi_xfer(b)
+            finally:
+                self._cs(False)                         # rising CS starts the write cycle
+            for _ in range(100):                        # each poll is a host round trip (ms)
+                if not self.eeprom_status() & EE_WIP:
+                    break
+            else:
+                raise BSLError(f"EEPROM page {page}: write cycle did not finish")
+            if progress:
+                progress(i, len(pages))
+        back = self.read_eeprom(size)
+        if back != data:
+            bad = next(i for i in range(size) if back[i] != data[i])
+            raise BSLError(f"EEPROM verify: first difference at 0x{bad:03X}")
+        self.log(f"EEPROM: {len(pages)} page(s) written and verified")
+        return len(pages)
+
     def read_eeprom(self, size: int = EEPROM_95040_SIZE,
                     progress: Callable[[int, int], None] | None = None) -> bytes:
         """Read a 95040 (512 B) in 256-byte halves (READ 03h / 0Bh)."""
@@ -561,3 +618,14 @@ def changed_sectors(current: bytes, image: bytes, sizes, base: int = EXT_FLASH[0
             out.append((base + off, image[off:off + size]))
         off += size
     return out
+
+
+def eeprom_page_checksum_ok(eeprom: bytes, page: int) -> bool:
+    """Bytes 14-15 (LE) = -(sum of bytes 0-13 + page index), or that plus 1
+    on pages whose descriptor has bit 6 set (the sum is taken minus 1)
+    (NefMoto docs/ME7-eeprom-checksum.md).  Bench 4B0906018CM: page 30 uses
+    the plain form, page 31 the +1 form.  Without the descriptor table either
+    form counts as valid."""
+    p = eeprom[page * EE_PAGE:page * EE_PAGE + EE_PAGE]
+    plain = (-(sum(p[:14]) + page)) & 0xFFFF
+    return (p[14] | p[15] << 8) in (plain, (plain + 1) & 0xFFFF)

@@ -214,6 +214,14 @@ vagflasher bsl read --port /dev/ttyUSB0 --what eeprom  --output eeprom.bin   # 5
   -> Unitronic Stage 2 file (6 of 19 sectors, 2 min 36 s including the 1 MB
   backup read; the ECU then booted and answered identify) -> stock again; each
   backup equalled the previous file byte for byte.
+* `vagflasher bsl write-eeprom FILE` writes a 512 B 95040 image: it saves the
+  current EEPROM as a backup, refuses a file whose page checksum fails on a
+  page where the ECU's copy passes (`--force` to override), writes only the
+  16-byte pages that differ (WREN, WRITE `02`/`0A`, WIP poll; refused if the
+  block-protect bits are set) and reads back. Bench, 4B0906018CM: page 31
+  changed, verified and restored to the original byte for byte; about 17 s per
+  run, mostly the 512 B read-back. The EEPROM holds immobilizer and adaptation
+  data: keep the backup.
 * `bsl read` is read-only: its only writes are to on-chip SFRs and internal RAM. No erase,
   no programming. ME7.1.1 boards with an ST10F275 are not covered.
 

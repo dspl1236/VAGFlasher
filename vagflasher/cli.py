@@ -611,3 +611,67 @@ def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore
         ser.close()
     console.print("[green]Boot-mode write complete and verified.[/green] Remove the boot-pin "
                   "ground and power-cycle the ECU.")
+
+
+@bsl.command("write-eeprom")
+@click.argument("epr_file", type=click.Path(exists=True))
+@click.option("--port",   default="auto", help="KKL serial port (auto: first KKL-looking USB serial)")
+@click.option("--baud",   default=125000, show_default=True, type=int,
+              help="Link speed after loading (from f_CPU 24 MHz; 125000 measured on an FT232R KKL)")
+@click.option("--backup", default=None,
+              help="Where to save the EEPROM as read before writing (default: next to EPR_FILE)")
+@click.option("--force",  is_flag=True,
+              help="Write even if a page checksum fails in the file where it passes on the ECU")
+def bsl_write_eeprom(epr_file, port, baud, backup, force):
+    """Write a 512 B 95040 EEPROM image in boot mode (ME7.5, CS P4.7).
+
+    Reads the EEPROM first and saves it as a backup, refuses a file whose page
+    checksum fails on a page where the ECU's current copy passes (a broken
+    edit), then writes only the 16-byte pages that differ and reads back.
+    The EEPROM holds immobilizer and adaptation data: keep the backup.
+    """
+    import datetime
+
+    import serial
+
+    from vagflasher.interfaces.kkl import find_port
+    from vagflasher.platforms import c167_bsl as B
+
+    data = Path(epr_file).read_bytes()
+    if len(data) != B.EEPROM_95040_SIZE:
+        raise click.ClickException(f"EEPROM image must be {B.EEPROM_95040_SIZE} bytes, got {len(data)}")
+    try:
+        B.baud_plan(baud)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+    if port == "auto":
+        port = find_port()
+    try:
+        ser = serial.Serial(port, B.BSL_BAUD, timeout=0.05)
+    except (serial.SerialException, OSError) as e:
+        raise click.ClickException(f"cannot open {port}: {e}") from e
+    src = Path(epr_file)
+    try:
+        ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
+        ldr.connect()
+        if baud != B.BSL_BAUD:
+            ldr.set_baud(baud)
+        ldr.eeprom_init()
+        current = ldr.read_eeprom()
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        bpath = Path(backup) if backup else src.with_name(f"{src.stem}.backup-{stamp}.bin")
+        bpath.write_bytes(current)
+        console.print(f"  Backup saved: {bpath}")
+        broken = [p for p in range(32)
+                  if B.eeprom_page_checksum_ok(current, p) and not B.eeprom_page_checksum_ok(data, p)]
+        if broken and not force:
+            raise click.ClickException(
+                f"page checksum fails in the file on page(s) {broken} where the ECU's copy passes; "
+                "nothing written (fix the checksums, or --force)")
+        n = ldr.write_eeprom(data, current)
+    except B.BSLError as e:
+        raise click.ClickException(f"{e}. The backup (if saved) holds the EEPROM as it was.") from e
+    finally:
+        ser.close()
+    console.print(f"[green]{n} page(s) written and verified.[/green] Remove the boot-pin ground and "
+                  "power-cycle the ECU.")
