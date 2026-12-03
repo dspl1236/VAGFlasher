@@ -449,3 +449,71 @@ class TestLookAhead:
         p = ME7Platform(fake, on_progress=quiet([]))
         await p.flash(me7.split_into_sectors(rom), rom=rom)
         assert int.from_bytes(fake.requests(0x34)[0][1:4], "big") == 0x800000
+
+
+def _c5_ranges(fake):
+    return [(int.from_bytes(r[2:5], "big"), int.from_bytes(r[5:8], "big"))
+            for r in fake.log if r[:2] == bytes([0x31, 0xC5])]
+
+
+class TestProgrammingFlag:
+    """Closing checksums: NefMoto/NefMotoOpenSource issue #5 (nyetwurk)."""
+
+    async def test_flash_ends_with_three_closing_checksums(self):
+        fake = script_ecu(FakeKLineInterface())
+        rom = make_rom()
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert _c5_ranges(fake)[-3:] == list(me7.CLOSE_CHECKSUM_RANGES)
+        reset = next(i for i, r in enumerate(fake.log) if r[:2] == bytes([0x11, 0x01]))
+        last_c5 = max(i for i, r in enumerate(fake.log) if r[:2] == bytes([0x31, 0xC5]))
+        assert last_c5 < reset
+        assert any("Closing checksums matched" in m for m in msgs)
+
+    async def test_alternating_look_ahead_still_closes(self):
+        # every sector differs: look-ahead mismatch, then verify match, so no
+        # three matches in a row during the writes; the closing three fix that
+        fake = script_ecu(FakeKLineInterface())
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        tail = [r for r in fake.log if r[:2] == bytes([0x33, 0xC5])][-3:]
+        assert len(tail) == 3
+
+    async def test_failed_flash_still_tries_closing(self):
+        fake = script_ecu(FakeKLineInterface(), matching=(0x800000, 0x804000, 0x806000, 0x808000))
+        rule = next(r for r in fake.rules if r.request == bytes([0x36]))
+        rule.responses = [negative(0x36, 0x72)]                       # write fails
+        rom = make_rom()
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        with pytest.raises(me7.ME7FlashError):
+            await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert _c5_ranges(fake)[-3:] == list(me7.CLOSE_CHECKSUM_RANGES)
+        assert any("trying the closing checksums anyway" in m for m in msgs)
+
+    async def test_mismatch_reported_not_raised(self):
+        fake = script_ecu(FakeKLineInterface())          # nothing written: no match
+        rom = make_rom()
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        await p.start_programming_session()
+        assert await p.close_programming(me7.split_into_sectors(rom)) is False
+        assert any("P0602" in m for m in msgs)
+
+    async def test_clear_flag_without_writing(self):
+        fake = script_ecu(FakeKLineInterface(), matching=(0x804000, 0x806000, 0x808000))
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        assert await p.clear_programming_flag(me7.split_into_sectors(rom)) is True
+        assert not fake.requests(0x34) and not any(r[:2] == bytes([0x31, 0xC4]) for r in fake.log)
+        assert _c5_ranges(fake) == list(me7.CLOSE_CHECKSUM_RANGES)
+
+    async def test_ranges_inside_one_top_boot_sector(self):
+        rom = make_rom()
+        blocks = me7.split_into_sectors(rom, "29F800BT")       # 64 KB sector at 0x800000
+        fake = script_ecu(FakeKLineInterface(), matching=(0x804000, 0x806000, 0x808000))
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.start_programming_session()
+        assert await p.close_programming(blocks) is True

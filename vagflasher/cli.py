@@ -270,6 +270,41 @@ def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberu
     console.print("\n[green]✓ Flash complete.[/green] Power-cycle the ECU before starting the engine.")
 
 
+@main.command("clear-flag")
+@click.argument("bin_file", type=click.Path(exists=True))
+@_common
+@click.option("--layout", default=None, help="ME7: flash sector layout (default 29F800BB)")
+def clear_flag(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberus_bus, layout):
+    """ME7: clear the programming flag (P0602 / 16986) without writing.
+
+    Enters the programming session, logs in, and runs the three closing
+    checksums (0x804000-0x805FFF, 0x806000-0x807FFF, 0x808000-0x80FFFF).
+    BIN_FILE must be the file that is on the ECU: the checksums only clear the
+    flag when they match.
+    """
+    if _ecu_family(ecu) != "me7":
+        raise click.ClickException("clear-flag is for ME7 only")
+    from vagflasher.platforms import me7
+    data = Path(bin_file).read_bytes()
+    try:
+        blocks = me7.split_into_sectors(data, layout or me7.DEFAULT_LAYOUT)
+    except me7.ME7FlashError as e:
+        raise click.ClickException(str(e)) from e
+    iface = _make_interface(interface, "me7", host=host, dll=dll, init=init,
+                            port=port, cerberus_bus=cerberus_bus, slow_address=slow_address)
+    result = {}
+
+    async def _go():
+        async with iface:
+            platform = _make_platform(ecu, iface, None, layout=layout)
+            result["ok"] = await platform.clear_programming_flag(blocks)
+
+    _run(_go())
+    if not result.get("ok"):
+        raise click.ClickException("closing checksums did not match: is BIN_FILE what the ECU holds?")
+    console.print("[green]Closing checksums matched.[/green] Power-cycle the ECU.")
+
+
 @main.command()
 @_common
 @click.option("--output",  required=True, help="Output .bin path")
@@ -462,3 +497,7 @@ def bsl_read(port, what, address, size, baud, output):
         ser.close()
     Path(output).write_bytes(data)
     console.print(f"[green]Wrote {output} ({len(data):,} bytes)[/green]")
+    if what == "eeprom":
+        for page, code, flag in B.programming_record(data):
+            state = "[red]SET (P0602 programming error)[/red]" if flag else "clear"
+            console.print(f"  page {page}: flash tool code {code!r}, programming flag {state}")
