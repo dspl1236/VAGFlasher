@@ -139,7 +139,19 @@ class FakeBSL:
                 self.state = "cmd"
             return
         self.buf.append(b)
-        if len(self.buf) < 6:
+        if self.buf[0] == bsl.CMD_ERASE and len(self.buf) == 4:
+            _, seg, hi, lo = self.buf
+            self.buf.clear()
+            return self._erase(seg << 16 | hi << 8 | lo)
+        if self.buf[0] == bsl.CMD_PROGRAM and len(self.buf) >= 6:
+            n = self.buf[4] << 8 | self.buf[5]
+            if len(self.buf) < 6 + n:
+                return
+            _, seg, hi, lo = self.buf[:4]
+            data = bytes(self.buf[6:6 + n])
+            self.buf.clear()
+            return self._program(seg << 16 | hi << 8 | lo, data)
+        if self.buf[0] in (bsl.CMD_ERASE, bsl.CMD_PROGRAM) or len(self.buf) < 6:
             return
         cmd, seg, hi, lo, x, y = self.buf
         self.buf.clear()
@@ -158,6 +170,34 @@ class FakeBSL:
             if addr == bsl.SSCTB:
                 self._ssc(x)
             self._answer(b"W")
+
+    # AM29F800BB: erase sets a whole sector to FF, program can only clear bits
+    flash_fail = False
+
+    def _sector(self, addr):
+        off = addr - 0x800000
+        for start, size in ((0, 0x4000), (0x4000, 0x2000), (0x6000, 0x2000), (0x8000, 0x8000)):
+            if start <= off < start + size:
+                return 0x800000 + start, size
+        return 0x800000 + (off & ~0xFFFF), 0x10000
+
+    def _erase(self, addr):
+        if self.flash_fail:
+            return self._answer(bytes([bsl.ACK_FAIL]))
+        start, size = self._sector(addr)
+        for a in range(start, start + size):
+            self.mem.pop(a, None)                         # unset = FF
+        self.erased = getattr(self, "erased", []) + [start]
+        self._answer(bytes([bsl.CMD_ERASE]))
+
+    def _program(self, addr, data):
+        if self.flash_fail:
+            return self._answer(bytes([bsl.ACK_FAIL]))
+        for i, v in enumerate(data):
+            a = addr + i
+            self.mem[a] = self.mem.get(a, 0xFF) & v
+        self.programmed = getattr(self, "programmed", []) + [(addr, len(data))]
+        self._answer(bytes([bsl.CMD_PROGRAM]))
 
     # SSC + 95040: a READ (03h / 0Bh) streams from the address sent
     eeprom = bytes((i * 7 + 3) & 0xFF for i in range(512))
@@ -281,3 +321,66 @@ def test_programming_record_decode():
     ee[0x1E0:0x1F0] = page
     ee[0x1F0:0x200] = page[:8] + b"\x80" + page[9:]
     assert bsl.programming_record(bytes(ee)) == [(30, "VAGFLA", False), (31, "VAGFLA", True)]
+
+
+# ── flash stage: erase / program ──────────────────────────────────────────
+def test_flash_stage_built_only_on_request():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect()
+    assert ldr.stage2 == STAGE2 and not ldr.flash_stage
+    with pytest.raises(bsl.BSLError, match="flash=True"):
+        ldr.erase_sector(0x8F0000)
+
+
+def test_flash_stage_fits_internal_ram():
+    st = bsl.build_stage2(flash=True)
+    assert st[:4] == STAGE2[:4]                          # same entry code
+    assert bsl.STAGE2_ORG + len(st) <= 0xFE00            # C167CR IRAM ends at FDFFh
+    assert bsl.PROG_BUF + bsl.PROG_CHUNK <= bsl.STAGE1_ORG
+
+
+def test_flash_stage_uses_bosch_unlock_cycles():
+    st = bsl.build_stage2(flash=True)
+    for imm in (0xAAAA, 0x5554, 0x0080):                  # MOV Rn,#imm in the stage
+        assert any(st[i] == 0xE6 and st[i + 2:i + 4] == imm.to_bytes(2, "little")
+                   for i in range(0, len(st) - 3, 2)), hex(imm)
+
+
+def test_write_sector_round_trip():
+    fake = FakeBSL()
+    fake.mem.update({0x8F0000 + i: 0x00 for i in range(16)})     # old content
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    data = bytes((i * 13) & 0xFF for i in range(0x10000))
+    ldr.write_sector(0x8F0000, data)
+    assert fake.erased == [0x8F0000]
+    assert ldr.read(0x8F0000, 0x10000) == data
+    assert all(n <= bsl.PROG_CHUNK for _a, n in fake.programmed)
+
+
+def test_program_skips_erased_chunks():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    ldr.program(0x8F0000, bytes([0xFF]) * 0x400 + bytes([0x12, 0x34]) + bytes([0xFF]) * 0x3FE)
+    assert fake.programmed == [(0x8F0400, bsl.PROG_CHUNK)]
+
+
+def test_flash_failure_reported():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    fake.flash_fail = True
+    with pytest.raises(bsl.BSLError, match="DQ5"):
+        ldr.erase_sector(0x8F0000)
+    with pytest.raises(bsl.BSLError, match="DQ5"):
+        ldr.program(0x8F0000, bytes(2))
+
+
+def test_program_alignment():
+    fake = FakeBSL()
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    with pytest.raises(ValueError):
+        ldr.program(0x8F0001, bytes(2))

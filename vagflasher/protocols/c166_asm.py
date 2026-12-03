@@ -49,6 +49,14 @@ def mov_st(m: int, n: int) -> bytes:       # MOV [Rm],Rn      B8 nm
     return bytes([0xB8, (_gpr(n) << 4) | _gpr(m)])
 
 
+def mov_ld(n: int, m: int) -> bytes:       # MOV Rn,[Rm]      A8 nm
+    return bytes([0xA8, (_gpr(n) << 4) | _gpr(m)])
+
+
+def mov_rr(n: int, m: int) -> bytes:       # MOV Rn,Rm        F0 nm
+    return bytes([0xF0, (_gpr(n) << 4) | _gpr(m)])
+
+
 def movb_ld(b: int, m: int) -> bytes:      # MOVB Rb,[Rm]     A9 bm
     return bytes([0xA9, (_gpr(b) << 4) | _gpr(m)])
 
