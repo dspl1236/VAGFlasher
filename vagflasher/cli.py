@@ -15,6 +15,7 @@ Usage:
     vagflasher identify --ecu me7  --interface kkl --port /dev/ttyUSB0   (dumb FTDI/CH340 KKL cable)
     vagflasher devices  --interface kkl
     vagflasher devices  --interface cerberus
+    vagflasher bsl read --port /dev/ttyUSB0 --what flash --output full.bin  (C167 boot mode, KKL)
 """
 from __future__ import annotations
 
@@ -383,3 +384,69 @@ def devices(interface, host, dll):
                           "(--port auto probes them; the other is the transparent K-line CDC).")
     else:
         console.print(f"Device discovery not available for interface: {interface}")
+
+
+# ── C167 bootstrap loader (boot mode) ─────────────────────────────────────────
+
+@main.group()
+def bsl():
+    """C167 boot mode over a KKL cable (ME7.5): read without KWP2000 login.
+
+    Power the ECU up with the boot pin (P0L.4) grounded, then run a command.
+    Read-only: nothing here erases or programs the flash.
+    """
+
+
+@bsl.command("read")
+@click.option("--port",   default="auto", help="KKL serial port (auto: first KKL-looking USB serial)")
+@click.option("--what",   default="flash", show_default=True,
+              type=click.Choice(["flash", "maskrom", "range"]),
+              help="flash: 1 MB external flash at 0x800000; maskrom: 32 KB internal ROM")
+@click.option("--address", default=None, help="--what range: start address (hex)")
+@click.option("--size",    default=None, help="--what range: size (hex)")
+@click.option("--baud",   default=9600, show_default=True, type=int,
+              help="Link speed after loading (scaled S0BG; 9600 keeps the BSL rate)")
+@click.option("--output", required=True, help="Output .bin path")
+def bsl_read(port, what, address, size, baud, output):
+    """Read the flash or mask ROM through the bootstrap loader."""
+    import serial
+
+    from vagflasher.interfaces.kkl import find_port
+    from vagflasher.platforms import c167_bsl as B
+
+    if what == "flash":
+        addr, length = B.EXT_FLASH
+    elif what == "maskrom":
+        addr, length = B.MASK_ROM
+    else:
+        if address is None or size is None:
+            raise click.UsageError("--what range needs --address and --size")
+        addr, length = int(address, 16), int(size, 16)
+    if port == "auto":
+        port = find_port()
+    try:
+        ser = serial.Serial(port, B.BSL_BAUD, timeout=0.05)
+    except (serial.SerialException, OSError) as e:
+        raise click.ClickException(f"cannot open {port}: {e}") from e
+    try:
+        ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
+        ldr.connect()
+        if baud != B.BSL_BAUD:
+            ldr.set_baud(baud)
+        if addr >= 0x10000:                   # outside internal ROM/RAM/SFRs: external bus
+            ldr.configure_bus()
+        console.print(f"Reading {length:#x} bytes from {addr:#08x} at {ser.baudrate} baud")
+        last = [-1]
+
+        def progress(done, total):
+            pct = done * 100 // total
+            if pct != last[0] and pct % 5 == 0:
+                last[0] = pct
+                console.print(f"  {pct:3d}%  {done:#x}/{total:#x}")
+        data = ldr.read(addr, length, progress=progress)
+    except B.BSLError as e:
+        raise click.ClickException(str(e)) from e
+    finally:
+        ser.close()
+    Path(output).write_bytes(data)
+    console.print(f"[green]✓ {output} ({len(data):,} bytes)[/green]")

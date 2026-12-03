@@ -14,7 +14,7 @@ VCDS/HEX interfaces are not J2534 devices and cannot be used.
 
 | ECU | Engine | Bus | Status |
 |-----|--------|-----|--------|
-| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000: dumb KKL cable (`kkl`), J2534, or CerberusCAN K-line head (PROVISIONAL) | **`identify` and the security-access key bench-verified 2026-12-02** (two ME7.5 over an FT232R KKL cable); the programming session was not reached on either, so flash/read stay untested, see [ME7 notes](#me7-notes) |
+| ME7.1 / ME7.1.1 / ME7.5 | 1.8T, 2.7T, 2.8 30v, 4.2 (C167, 1 MB 29F800) | K-line KWP2000: dumb KKL cable (`kkl`), J2534, or CerberusCAN K-line head (PROVISIONAL); ME7.5 boot mode (`bsl read`) over the KKL cable | **K-line flash bench-verified 2026-12-03** on a 4B0906018CM (full 1 MB written, ECU checksums matched); **boot-mode read bench-verified** on the same ECU (mask ROM and 1 MB flash, byte for byte); K-line read is refused by the ME7.5 firmware, see [ME7 notes](#me7-notes) |
 | ME17.5 (MED17.5) | EA888 Gen1/1.5 CCTA/CCZA 200HP | CAN / ISO-TP: FunkBridge, J2534, CerberusCAN | Sequence in place; **security access PROVISIONAL** (needs the SA2 bytecode interpreter), see [ME17 notes](#me17-notes) |
 | ME17.5.2 | EA888 Gen2 / 07K | CAN / ISO-TP | same as ME17.5 |
 | EDC17C46 / EDC17CP44 | TDI 2.0 / 3.0 | CAN / ISO-TP | planned |
@@ -136,7 +136,7 @@ engine off, ignition on.
 | Fast init, header target 0x10, 3-byte header for StartCommunication then 1-byte header (KB1 EF has HB0), StopCommunication 0x82 on close | **Confirmed on the bench ME7.5** 06AUNI032BT (FT232R KKL, 2026-12-02): `81 10 F1 81 03` → `C1 EF 8F`; headers 0x01 and 0x11 silent; the separate-length-byte form gets `7F 81 11`; `02 10 81 93` → `02 50 81 D3`; `0x20` refused (NRC 0x11), `0x82` → `C2` |
 | Ident options | On that ECU 0x87 is a version record (`P0000` / `A4.0.2`), 0x88/0x89 NRC 0x12, 0x94 `1000011111`, 0x9B the 46-byte record (part number, SW version, coding, WSC, component), 0x9C flash status. Part number is taken from 0x9B when 0x87 is not one; the coding/WSC split is PROVISIONAL (one ECU) |
 | SecurityAccess in the standard session ("PreNegotiateSecurity") | On that ECU refused with NRC 0x10 in sessions 0x81 and 0x86, levels 0x01 and 0x03; the tool logs it and continues to 0x85 instead of stopping |
-| StartDiagnosticSession 0x85 | Not reached on either bench ECU. Unitronic `06AUNI032BT`: `7F 10 78` five times then silence. Stock `8E0909518AK`, logged in: `7F 10 78` about 100 times over 4 s then silence, identical at baud bytes for 10400, 38400 and 124800, with 1-byte or 3-byte headers, via fast init at `0x10` or 5-baud at `0x01`, with or without a baud byte, with timing parameters read first; nothing at the new rate; a fresh fast init ~1.5 s later reaches the normal firmware, not a kernel. Ident `0x9C` byte 3 (NefMoto's precondition bits) is 00. NefMoto's notes: ME7.5 bench programming needs **pin 121 at +12 V**; not yet checked on this harness. Everything after this row is **still unverified** |
+| StartDiagnosticSession 0x85 | **Reached on the bench 4B0906018CM (2026-12-03)** with pin 121 at switched +12 V: `10 85` → `50 85`, then SecurityAccess again (seed `00 00 00 00`). Without pin 121 the ECU answers `7F 10 78` about 100 times and resets (the earlier `8E0909518AK` failure; the `06AUNI032BT` refused the login before that). Each `10 85` raises the 0x9C attempt counter; after it the ECU is silent until a key cycle |
 | Development session 0x86 for reads | On the stock ECU `10 86` is refused (`7F 10 33`) until the standard-session login, then accepted; inside it RequestUpload 0x35 and ReadMemoryByAddress 0x23 are refused with NRC 0x11, so an ME7.5 read needs the programming session |
 | Standard session 0x81 | Refused (`7F 10 12`) by the stock ECU; the tool never requests it, SecurityAccess works straight after the init |
 | VAG extensions: erase 0x31 C4 / checksum 0x31 C5 routine layouts, 6-byte tool code, 0x34 "access granted" byte | PROVISIONAL: publicly documented ECU behaviour, consistent across community flashers, not reached on the bench |
@@ -147,6 +147,33 @@ engine off, ignition on.
 | J2534 ISO14230 checksum done by the DLL | PROVISIONAL (J2534-1 rule, unverified with a capture; `kline_dll_checksum=False` switches to software) |
 | ME7.1.1 link drop after 0x85 and re-init | PROVISIONAL (user bench note; other flashers have no such step); applied only if the link actually drops |
 | Faster programming baud | Not implemented; the session stays at 10400 (about 20 minutes for 1 MB) |
+
+### Boot mode (C167 bootstrap loader, ME7.5)
+
+`vagflasher bsl read` reads an ME7.5 without any KWP2000 login, through the
+same KKL cable: the C167's bootstrap loader (Infineon C167CR User's Manual,
+ch. 14) takes 32 bytes into internal RAM, VAGFlasher loads a small reader
+there, sets the Bosch bus configuration (from the mask ROM's startup code) and
+reads.
+
+```
+vagflasher bsl read --port /dev/ttyUSB0 --what flash   --output flash.bin    # 1 MB at 0x800000
+vagflasher bsl read --port /dev/ttyUSB0 --what maskrom --output maskrom.bin  # 32 KB internal ROM
+```
+
+* **Entry:** power the ECU up with the boot pin (P0L.4) grounded. On the
+  4B0906018CM it is a via between the Bosch 30380 ASIC and the flash. Pin 121
+  is not needed in boot mode.
+* **Bench, 2026-12-03:** 4B0906018CM (Infineon B59233 C167), FT232R KKL. ID
+  byte `C5` at 9600 baud; the mask ROM matched the KTAG `.MPC` and the full
+  1 MB flash matched the file flashed over the K-line. About 71 s per 64 KB
+  (19 minutes for 1 MB) at 9600.
+* `--baud` raises the link after loading by scaling S0BG from the value the
+  loader autobauded to (exact ratios: 28800, 182400, ...). Whether the ECU's
+  K-line transceiver and the cable keep up is per setup; if the link is lost,
+  power-cycle into boot mode and use a lower rate.
+* Read-only: the only writes are to on-chip SFRs and internal RAM. No erase,
+  no programming. ME7.1.1 boards with an ST10F275 are not covered.
 
 ## ME17 notes
 
