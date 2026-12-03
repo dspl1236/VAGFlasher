@@ -159,6 +159,7 @@ reads.
 ```
 vagflasher bsl read --port /dev/ttyUSB0 --what flash   --output flash.bin    # 1 MB at 0x800000
 vagflasher bsl read --port /dev/ttyUSB0 --what maskrom --output maskrom.bin  # 32 KB internal ROM
+vagflasher bsl read --port /dev/ttyUSB0 --what eeprom  --output eeprom.bin   # 512 B 95040 (SSC)
 ```
 
 * **Entry:** power the ECU up with the boot pin (P0L.4) grounded. On the
@@ -175,6 +176,12 @@ vagflasher bsl read --port /dev/ttyUSB0 --what maskrom --output maskrom.bin  # 3
   **125000** (about 2¼ minutes for 1 MB). At 250000 the FT232R cable's own echo
   is corrupt. Rates more than 1 % off a reachable S0BG are refused; if the link
   is lost, power-cycle into boot mode and use a lower rate.
+* `--what eeprom` reads the 95040 over the C167's SSC with the settings the
+  4B0906018CM firmware's own driver uses (CS P4.7 active low, SSCCON 4637h,
+  SSCBR 000Bh = 1 MHz, READ 03h/0Bh). Bench: 512 B in 17 s at 125000; the part
+  number and software version in it are those of the file flashed over the
+  K-line. Other ME7.5 builds are assumed to wire the EEPROM the same way
+  (**unverified**).
 * Read-only: the only writes are to on-chip SFRs and internal RAM. No erase,
   no programming. ME7.1.1 boards with an ST10F275 are not covered.
 
