@@ -214,6 +214,13 @@ vagflasher bsl read --port /dev/ttyUSB0 --what eeprom  --output eeprom.bin   # 5
   -> Unitronic Stage 2 file (6 of 19 sectors, 2 min 36 s including the 1 MB
   backup read; the ECU then booted and answered identify) -> stock again; each
   backup equalled the previous file byte for byte.
+* By default `bsl write` does not read the whole flash: the loader computes a
+  per-sector sum on the ECU (Fletcher-style, all 19 sectors in 1.1 s), only the
+  sectors that differ are read before they are erased, and the backup is still
+  the complete old flash (unchanged sectors equal the file). Bench: the same
+  stock <-> Unitronic round trip took 1 min 37 s per write instead of 2 min 36 s,
+  and both reconstructed backups equalled the previous file byte for byte.
+  `--full-read` reads everything as before.
 * `vagflasher bsl write-eeprom FILE` writes a 512 B 95040 image: it saves the
   current EEPROM as a backup, refuses a file whose page checksum fails on a
   page where the ECU's copy passes (`--force` to override), writes only the
