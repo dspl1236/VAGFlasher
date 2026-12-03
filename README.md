@@ -210,7 +210,10 @@ vagflasher bsl read --port /dev/ttyUSB0 --what eeprom  --output eeprom.bin   # 5
   AM29F800 word-mode command cycles the Bosch programming kernel uses
   (AA to 0x80AAAA, 55 to 0x805554). Bench, 4B0906018CM: sector 0x810000
   (63 KB of code) erased in 0.4 s, programmed in 9.2 s at 125000 baud, read
-  back identical; 0x8F0000 likewise.
+  back identical; 0x8F0000 likewise. Full round trip with `bsl write`: stock
+  -> Unitronic Stage 2 file (6 of 19 sectors, 2 min 36 s including the 1 MB
+  backup read; the ECU then booted and answered identify) -> stock again; each
+  backup equalled the previous file byte for byte.
 * `bsl read` is read-only: its only writes are to on-chip SFRs and internal RAM. No erase,
   no programming. ME7.1.1 boards with an ST10F275 are not covered.
 
