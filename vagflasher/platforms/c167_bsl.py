@@ -551,3 +551,13 @@ class C167BootLoader:
     def _require_flash(self) -> None:
         if not self.flash_stage:
             raise BSLError("connect(flash=True) first: the read-only stage has no erase/program")
+
+
+def changed_sectors(current: bytes, image: bytes, sizes, base: int = EXT_FLASH[0]):
+    """(address, data) for each sector of ``image`` that differs from ``current``."""
+    out, off = [], 0
+    for size in sizes:
+        if image[off:off + size] != current[off:off + size]:
+            out.append((base + off, image[off:off + size]))
+        off += size
+    return out

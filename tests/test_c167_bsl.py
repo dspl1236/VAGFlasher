@@ -384,3 +384,44 @@ def test_program_alignment():
     ldr.connect(flash=True)
     with pytest.raises(ValueError):
         ldr.program(0x8F0001, bytes(2))
+
+
+def _image(pn: bytes, marker: int) -> bytes:
+    from tests.synthetic_rom import make_rom_with_checksum
+    d = bytearray(b"\xff" * 0x100000)
+    d[0x1000:0x1000 + len(pn)] = pn
+    d[0x20000:0x20010] = bytes([marker]) * 16           # one 64 KB sector differs per marker
+    return bytes(make_rom_with_checksum(data=d).data)
+
+
+def _bsl_write(monkeypatch, tmp_path, ecu_image, file_image, *extra):
+    import serial
+    from click.testing import CliRunner
+
+    from vagflasher.cli import main
+
+    fake = FakeBSL()
+    fake.mem.update({0x800000 + i: v for i, v in enumerate(ecu_image) if v != 0xFF})
+    fake.close = lambda: None
+    monkeypatch.setattr(serial, "Serial", lambda *a, **k: fake)
+    f = tmp_path / "new.bin"
+    f.write_bytes(file_image)
+    r = CliRunner().invoke(main, ["bsl", "write", "--port", "X", "--baud", "9600",
+                                  "--backup", str(tmp_path / "bak.bin"), *extra, str(f)])
+    return fake, r
+
+
+def test_cli_bsl_write_only_changed_sectors(monkeypatch, tmp_path):
+    old, new = _image(b"4B0906018CM", 0x11), _image(b"4B0906018CM", 0x22)
+    fake, r = _bsl_write(monkeypatch, tmp_path, old, new)
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "bak.bin").read_bytes() == old
+    assert 0x820000 in fake.erased and 0x800000 not in fake.erased
+    assert bytes(fake.mem.get(0x800000 + i, 0xFF) for i in range(0x100000)) == new
+
+
+def test_cli_bsl_write_part_number_mismatch(monkeypatch, tmp_path):
+    fake, r = _bsl_write(monkeypatch, tmp_path, _image(b"4B0906018CM", 1), _image(b"8D0907551M", 2))
+    assert r.exit_code != 0 and "part numbers differ" in r.output
+    assert not getattr(fake, "erased", [])
+    assert (tmp_path / "bak.bin").exists()

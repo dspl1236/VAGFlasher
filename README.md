@@ -203,7 +203,15 @@ vagflasher bsl read --port /dev/ttyUSB0 --what eeprom  --output eeprom.bin   # 5
   number and software version in it are those of the file flashed over the
   K-line. Other ME7.5 builds are assumed to wire the EEPROM the same way
   (**unverified**).
-* Read-only: the only writes are to on-chip SFRs and internal RAM. No erase,
+* `vagflasher bsl write FILE` writes in boot mode, no KWP2000 login: checksum
+  gate as for `flash`, then it reads the whole flash and saves it as a backup,
+  checks the part number (`--force` to override), and erases, programs and
+  read-back verifies only the sectors that differ. The flash stage uses the
+  AM29F800 word-mode command cycles the Bosch programming kernel uses
+  (AA to 0x80AAAA, 55 to 0x805554). Bench, 4B0906018CM: sector 0x810000
+  (63 KB of code) erased in 0.4 s, programmed in 9.2 s at 125000 baud, read
+  back identical; 0x8F0000 likewise.
+* `bsl read` is read-only: its only writes are to on-chip SFRs and internal RAM. No erase,
   no programming. ME7.1.1 boards with an ST10F275 are not covered.
 
 ## ME17 notes
