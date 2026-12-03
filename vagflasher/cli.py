@@ -536,12 +536,18 @@ def bsl_read(port, what, address, size, baud, output):
 @click.option("--force",  is_flag=True, help="Write even if the file's part number differs from the ECU's")
 @click.option("--fix-checksums", is_flag=True, help="Correct the file's ME7 checksums first")
 @click.option("--ignore-checksums", is_flag=True, help="Write even if the checksums do not verify")
-def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore_checksums):
+@click.option("--full-read", is_flag=True,
+              help="Read the whole flash for the backup and the comparison instead of "
+                   "comparing per-sector sums computed on the ECU")
+def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore_checksums,
+              full_read):
     """Write a 1 MB ME7.5 image in boot mode (no KWP2000 login).
 
-    Reads the whole flash first and saves it as a backup, checks the part
-    number, then erases, programs and read-back verifies only the sectors
-    that differ.  Power the ECU up with the boot pin grounded first.
+    Finds the sectors that differ (sums computed on the ECU, or --full-read),
+    reads those before erasing them and saves a complete backup of the flash
+    as it was (unchanged sectors equal the file), checks the part number,
+    then erases, programs and read-back verifies only the changed sectors.
+    Power the ECU up with the boot pin grounded first.
     """
     import datetime
 
@@ -587,9 +593,19 @@ def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore
         if baud != B.BSL_BAUD:
             ldr.set_baud(baud)
         ldr.configure_bus()
-        console.print("Reading the current flash (backup)...")
         addr, size = B.EXT_FLASH
-        current = ldr.read(addr, size)
+        if full_read:
+            console.print("Reading the current flash (backup)...")
+            current = ldr.read(addr, size)
+        else:
+            console.print("Comparing sector sums on the ECU...")
+            old, off = bytearray(image), 0
+            for sz in sizes:
+                a = addr + off
+                if ldr.sum_range(a, sz) != B.range_sum(image[off:off + sz]):
+                    old[off:off + sz] = ldr.read(a, sz)       # the sector as it is now
+                off += sz
+            current = bytes(old)
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         bpath = Path(backup) if backup else src.with_name(f"{src.stem}.backup-{stamp}.bin")
         bpath.write_bytes(current)

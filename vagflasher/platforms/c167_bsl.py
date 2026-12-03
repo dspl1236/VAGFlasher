@@ -70,6 +70,7 @@ CMD_READ = 0x52         # 'R'
 CMD_WRITE = 0x57        # 'W'
 CMD_ERASE = 0x45        # 'E'  (flash stage only)
 CMD_PROGRAM = 0x50      # 'P'  (flash stage only)
+CMD_SUM = 0x43          # 'C'  (flash stage only): range sum, see range_sum()
 ACK_FAIL = 0x58         # 'X'
 
 # AM29F800 in word mode, as the Bosch programming kernel drives it (flash
@@ -186,12 +187,16 @@ def build_stage2(flash: bool = False) -> bytes:
         a.jmpr("EQ", "erase_j")
         a.emit(A.cmp_imm(1, CMD_PROGRAM))
         a.jmpr("EQ", "prog_j")
+        a.emit(A.cmp_imm(1, CMD_SUM))
+        a.jmpr("EQ", "sum_j")
     a.jmpr("UC", "main")
     if flash:
         a.label("erase_j")
         a.jmpa("UC", "erase")
         a.label("prog_j")
         a.jmpa("UC", "program")
+        a.label("sum_j")
+        a.jmpa("UC", "rsum")
 
     a.label("read")
     addr()
@@ -285,6 +290,25 @@ def _flash_commands(a, rx, tx, addr) -> None:
     a.emit(A.add3(4, 2), A.sub3(8, 2))
     a.jmpr("NZ", "pword")
     tx(1)                                                          # ack 'P'
+    a.jmpa("UC", STAGE2_ORG)
+
+    # C: range sum over n words -> A lo, A hi, B lo, B hi
+    a.label("rsum")
+    addr()
+    rx(8)
+    a.emit(A.shl(8, 8))
+    rx(6)
+    a.emit(A.or_rr(8, 6))                                          # R8 = word count
+    a.emit(A.mov_imm(5, 0), A.mov_imm(9, 0))
+    a.label("sloop")
+    a.emit(A.exts_r(3), A.mov_ld(6, 4), A.add_rr(5, 6), A.add_rr(9, 5),
+           A.add3(4, 2), A.sub3(8, 1))
+    a.jmpr("NZ", "sloop")
+    for reg in (5, 9):
+        a.emit(A.mov_rr(2, reg))
+        tx(2)
+        a.emit(A.mov_rr(2, reg), A.shr(2, 8))
+        tx(2)
     a.jmpa("UC", STAGE2_ORG)
 
     # failure: chip back to read mode (F0), answer 'X'
@@ -595,6 +619,18 @@ class C167BootLoader:
             if progress:
                 progress(done, len(data))
 
+    def sum_range(self, addr: int, size: int) -> int:
+        """The ECU's range_sum() over ``size`` bytes (even, inside one segment)."""
+        self._require_flash()
+        if addr & 1 or size & 1 or not 0 < size <= 0x10000 or (addr & 0xFFFF) + size > 0x10000:
+            raise ValueError(f"sum {addr:06X}+{size:#x}: even, non-empty, inside one segment")
+        seg, off, n = addr >> 16, addr & 0xFFFF, size // 2
+        self._send(bytes([CMD_SUM, seg, off >> 8, off & 0xFF, n >> 8, n & 0xFF]))
+        r = self._recv(4, 5.0)
+        if len(r) != 4:
+            raise BSLError(f"sum {addr:06X}+{size:#x}: got {r.hex() or 'nothing'}")
+        return (r[2] | r[3] << 8) << 16 | (r[0] | r[1] << 8)
+
     def write_sector(self, addr: int, data: bytes,
                      progress: Callable[[int, int], None] | None = None) -> None:
         """Erase, program and read back one sector."""
@@ -629,3 +665,15 @@ def eeprom_page_checksum_ok(eeprom: bytes, page: int) -> bool:
     p = eeprom[page * EE_PAGE:page * EE_PAGE + EE_PAGE]
     plain = (-(sum(p[:14]) + page)) & 0xFFFF
     return (p[14] | p[15] << 8) in (plain, (plain + 1) & 0xFFFF)
+
+
+def range_sum(data: bytes) -> int:
+    """What the loader's 'C' command computes: over the little-endian words,
+    A += word, B += A (both mod 2**16); returns B << 16 | A.  Order-sensitive
+    (a Fletcher-style pair), used to find sectors that differ, never as the
+    only check of written data (that is a full read-back)."""
+    a = b = 0
+    for i in range(0, len(data) - 1, 2):
+        a = (a + (data[i] | data[i + 1] << 8)) & 0xFFFF
+        b = (b + a) & 0xFFFF
+    return b << 16 | a

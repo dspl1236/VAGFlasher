@@ -160,6 +160,12 @@ class FakeBSL:
             n = x << 8 | y
             self._answer(bytes(self.mem.get(seg << 16 | ((addr + i) & 0xFFFF), 0xFF)
                                for i in range(n)))
+        elif cmd == bsl.CMD_SUM:
+            n = x << 8 | y
+            data = bytes(self.mem.get(seg << 16 | ((addr + i) & 0xFFFF), 0xFF) for i in range(2 * n))
+            v = bsl.range_sum(data)
+            self.sums = getattr(self, "sums", 0) + 1
+            self._answer(bytes([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, v >> 24]))
         elif cmd == 0x57:
             if addr == bsl.S0BG:
                 self.s0bg = x | y << 8
@@ -411,7 +417,7 @@ def _image(pn: bytes, marker: int) -> bytes:
     return bytes(make_rom_with_checksum(data=d).data)
 
 
-def _bsl_write(monkeypatch, tmp_path, ecu_image, file_image, *extra):
+def _bsl_write(monkeypatch, tmp_path, ecu_image, file_image, *extra, reads=None):
     import serial
     from click.testing import CliRunner
 
@@ -420,6 +426,13 @@ def _bsl_write(monkeypatch, tmp_path, ecu_image, file_image, *extra):
     fake = FakeBSL()
     fake.mem.update({0x800000 + i: v for i, v in enumerate(ecu_image) if v != 0xFF})
     fake.close = lambda: None
+    if reads is not None:
+        orig = fake._answer
+
+        def counting(data):
+            reads.append(len(data))
+            orig(data)
+        fake._answer = counting
     monkeypatch.setattr(serial, "Serial", lambda *a, **k: fake)
     f = tmp_path / "new.bin"
     f.write_bytes(file_image)
@@ -520,3 +533,45 @@ def test_cli_write_eeprom_refuses_broken_page_checksum(monkeypatch, tmp_path):
     fake, r = _write_eeprom_cli(monkeypatch, tmp_path, ecu, bytes(new))
     assert r.exit_code != 0 and "page(s) [2]" in r.output
     assert bytes(fake.eeprom) == ecu
+
+
+# ── fast write: sector sums on the ECU ────────────────────────────────────
+def test_range_sum_is_order_sensitive():
+    assert bsl.range_sum(bytes([1, 0, 2, 0])) == (1 + 3) << 16 | 3
+    assert bsl.range_sum(bytes([1, 0, 2, 0])) != bsl.range_sum(bytes([2, 0, 1, 0]))
+    assert bsl.range_sum(bytes(0x10000)) == 0
+
+
+def test_flash_stage_with_sum_fits():
+    st = bsl.build_stage2(flash=True)
+    assert bsl.STAGE2_ORG + len(st) <= 0xFE00
+
+
+def test_sum_range_matches_host():
+    fake = FakeBSL()
+    data = bytes((i * 31 + 7) & 0xFF for i in range(0x10000))
+    fake.mem.update({0x8A0000 + i: v for i, v in enumerate(data)})
+    ldr = bsl.C167BootLoader(fake)
+    ldr.connect(flash=True)
+    assert ldr.sum_range(0x8A0000, 0x10000) == bsl.range_sum(data)
+    with pytest.raises(ValueError):
+        ldr.sum_range(0x8AFFF0, 0x20)                         # crosses a segment
+
+
+def test_cli_bsl_write_fast_reads_only_changed(monkeypatch, tmp_path):
+    old, new = _image(b"4B0906018CM", 0x11), _image(b"4B0906018CM", 0x22)
+    reads = []
+    fake, r = _bsl_write(monkeypatch, tmp_path, old, new, reads=reads)
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "bak.bin").read_bytes() == old         # complete backup all the same
+    assert bytes(fake.mem.get(0x800000 + i, 0xFF) for i in range(0x100000)) == new
+    assert fake.sums == 19
+    assert sum(n for n in reads if n > 4) < 0x60000           # far less than 1 MB read
+
+
+def test_cli_bsl_write_full_read_option(monkeypatch, tmp_path):
+    old, new = _image(b"4B0906018CM", 0x11), _image(b"4B0906018CM", 0x22)
+    fake, r = _bsl_write(monkeypatch, tmp_path, old, new, "--full-read")
+    assert r.exit_code == 0, r.output
+    assert not getattr(fake, "sums", 0)
+    assert (tmp_path / "bak.bin").read_bytes() == old
