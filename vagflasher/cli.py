@@ -62,7 +62,7 @@ def _cerberus_mode_for(family: str) -> str:
 
 def _make_interface(iface_name: str, family: str, host: str | None = None,
                     dll: str | None = None, init: str = "fast",
-                    port: str = "auto", cerberus_bus: int = 1):
+                    port: str = "auto", cerberus_bus: int = 1, slow_address: int | None = None):
     name = iface_name.lower()
     protocol = _protocol_for(family)
     if name in ("cerberus", "cerberuscan", "orthrus"):
@@ -85,7 +85,8 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
         from vagflasher.interfaces.base import InterfaceError
         from vagflasher.interfaces.kkl import KKLInterface
         try:
-            return KKLInterface(port=port, init=init)
+            kw = {} if slow_address is None else {"slow_address": slow_address}
+            return KKLInterface(port=port, init=init, **kw)
         except InterfaceError as e:
             raise click.ClickException(str(e)) from e
     if name in ("funkbridge", "funk", "esp32"):
@@ -118,7 +119,7 @@ def _make_interface(iface_name: str, family: str, host: str | None = None,
 # ── Platform factory ──────────────────────────────────────────────────────────
 
 def _make_platform(ecu_name: str, iface, bcb_key: str | None = None,
-                   layout: str | None = None, force: bool = False):
+                   layout: str | None = None, force: bool = False, write_all: bool = False):
     family = _ecu_family(ecu_name)
     if family == "me17":
         from vagflasher.platforms.me17 import ME17Platform
@@ -126,7 +127,8 @@ def _make_platform(ecu_name: str, iface, bcb_key: str | None = None,
     if family == "me7":
         from vagflasher.platforms.me7 import DEFAULT_LAYOUT, ME7Platform
         variant = "me711" if ecu_name.lower() in ("me711", "me7.1.1") else "me7"
-        return ME7Platform(iface, variant=variant, layout=layout or DEFAULT_LAYOUT, force=force)
+        return ME7Platform(iface, variant=variant, layout=layout or DEFAULT_LAYOUT, force=force,
+                           write_all=write_all)
     from vagflasher.platforms.med9 import MED9Platform
     return MED9Platform(iface)
 
@@ -158,7 +160,10 @@ common = [
     click.option("--host",      default=None,  help="FunkBridge host (default: funkbridge.local)"),
     click.option("--dll",       default=None,  help="J2534 DLL path (auto-detected if omitted)"),
     click.option("--init",      default="fast", type=click.Choice(["fast", "slow"]),
-                 help="K-line init (ME7): fast init (default) or 5-baud init at 0x11"),
+                 help="K-line init (ME7): fast init (default) or 5-baud init (address: --slow-address)"),
+    click.option("--slow-address", default="0x11", callback=lambda c, p, v: int(v, 0), show_default=True,
+                 help="KKL 5-baud init address. An ME7 loader left waiting by an unfinished flash "
+                      "answers only a 5-baud init at 0x01 (bench, 4B0906018CM)"),
     click.option("--port",      default="auto",
                  help="Serial port for --interface cerberus (default: auto-detect by USB VID/PID + INFO "
                       "probe) or --interface kkl (default: the one FTDI/CH340 port)"),
@@ -175,7 +180,7 @@ def _common(f):
 
 @main.command()
 @_common
-def identify(ecu, interface, host, dll, init, port, cerberus_bus):
+def identify(ecu, interface, host, dll, init, slow_address, port, cerberus_bus):
     """Connect read-only and print the ECU identification (part number, software, flash status)."""
     family = _ecu_family(ecu)
     if family not in ("me7", "med9"):
@@ -185,7 +190,7 @@ def identify(ecu, interface, host, dll, init, port, cerberus_bus):
         console.print("  [yellow]MED9.1 support is read-only and PROVISIONAL[/yellow] "
                       "(KWP2000 over VW TP 2.0, no bench run yet). Bench ECU, never a car.")
     iface = _make_interface(interface, family, host=host, dll=dll, init=init,
-                            port=port, cerberus_bus=cerberus_bus)
+                            port=port, cerberus_bus=cerberus_bus, slow_address=slow_address)
 
     async def _go():
         async with iface:
@@ -211,9 +216,11 @@ def identify(ecu, interface, host, dll, init, port, cerberus_bus):
 @click.option("--bcb-key",  default=None,  help="ME17: override BCB SA2 key")
 @click.option("--layout",   default=None,  help="ME7: flash sector layout 29F800BB (default), 29F800BT, 29F800")
 @click.option("--force",    is_flag=True,  help="ME7: flash even if the file's part number differs from the ECU's")
+@click.option("--all-sectors", is_flag=True,
+              help="ME7: erase and write every sector, even those the ECU's checksum says already match")
 @click.option("--dry-run",  is_flag=True,  help="Validate the file and show the plan without connecting")
-def flash(bin_file, ecu, interface, host, dll, init, port, cerberus_bus, bcb_key, layout, force,
-          dry_run):
+def flash(bin_file, ecu, interface, host, dll, init, slow_address, port, cerberus_bus, bcb_key, layout, force,
+          all_sectors, dry_run):
     """Flash a .bin file to the ECU."""
     family = _ecu_family(ecu)
     if family == "med9":
@@ -247,11 +254,12 @@ def flash(bin_file, ecu, interface, host, dll, init, port, cerberus_bus, bcb_key
         return
 
     iface = _make_interface(interface, family, host=host, dll=dll, init=init,
-                            port=port, cerberus_bus=cerberus_bus)
+                            port=port, cerberus_bus=cerberus_bus, slow_address=slow_address)
 
     async def _go():
         async with iface:
-            platform = _make_platform(ecu, iface, bcb_key, layout=layout, force=force)
+            platform = _make_platform(ecu, iface, bcb_key, layout=layout, force=force,
+                                      write_all=all_sectors)
             if family == "me7":
                 await platform.flash(blocks, rom=data)
             else:
@@ -267,7 +275,7 @@ def flash(bin_file, ecu, interface, host, dll, init, port, cerberus_bus, bcb_key
 @click.option("--address", default=None,  help="Start address (hex); default per platform")
 @click.option("--size",    default=None,  help="Read size (hex); default per platform")
 @click.option("--dry-run", is_flag=True,  help="Show the read plan without connecting (MED9: the only mode)")
-def read(ecu, interface, host, dll, init, port, cerberus_bus, output, address, size, dry_run):
+def read(ecu, interface, host, dll, init, slow_address, port, cerberus_bus, output, address, size, dry_run):
     """Read ECU flash to a .bin file."""
     family = _ecu_family(ecu)
     if family == "me7":
@@ -302,7 +310,7 @@ def read(ecu, interface, host, dll, init, port, cerberus_bus, output, address, s
         return
 
     iface = _make_interface(interface, family, host=host, dll=dll, init=init,
-                            port=port, cerberus_bus=cerberus_bus)
+                            port=port, cerberus_bus=cerberus_bus, slow_address=slow_address)
 
     async def _go():
         async with iface:

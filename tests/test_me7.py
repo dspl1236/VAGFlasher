@@ -1,9 +1,11 @@
 """ME7 platform against the scripted FakeKLineInterface."""
 import pytest
 
-from tests.fake_kline import DROP, PENDING, FakeKLineInterface, negative, positive
+from tests.fake_kline import DROP, PENDING, FakeKLineInterface, Rule, negative, positive
+from vagflasher.interfaces.base import InterfaceError
 from vagflasher.platforms import me7
 from vagflasher.platforms.me7 import ME7FlashError, ME7Platform
+from vagflasher.protocols.bosch_transfer import decode_download
 from vagflasher.protocols.sa2 import sa2_me7
 
 PN = b"8D0907551M"
@@ -19,7 +21,10 @@ def make_rom(pn: bytes = PN) -> bytes:
 
 def script_ecu(fake: FakeKLineInterface, *, pn: bytes = PN, session_nrc: int | None = None,
                key_nrc: int | None = None, drop_after_session: bool = False,
-               pending_erase: bool = True, checksum_supported: bool = True) -> FakeKLineInterface:
+               pending_erase: bool = True, checksum_supported: bool = True,
+               matching: tuple[int, ...] = ()) -> FakeKLineInterface:
+    """``matching``: sector addresses whose flash already equals the file, so
+    the 0x31 C5 look-ahead reports a match before anything is written."""
     # identification
     fake.on(bytes([0x1A, 0x87]), positive(0x1A, 0x87, *pn))
     fake.on(bytes([0x1A, 0x88]), positive(0x1A, 0x88, *b"0261207931"))
@@ -49,12 +54,25 @@ def script_ecu(fake: FakeKLineInterface, *, pn: bytes = PN, session_nrc: int | N
         fake.on(bytes([0x33, 0xC4]), [PENDING, positive(0x33, 0xC4, 0x00)])
     else:
         fake.on(bytes([0x33, 0xC4]), positive(0x33, 0xC4, 0x00))
-    fake.on(bytes([0x34]), positive(0x34, 0xFE), prefix=True)
+    state = {"written": set(matching), "last": None}
+
+    def download(req):
+        state["written"].add(int.from_bytes(req[1:4], "big"))
+        return positive(0x34, 0xFE)
+
+    def checksum_start(req):
+        state["last"] = int.from_bytes(req[2:5], "big")
+        return positive(0x31, 0xC5)
+
+    def checksum_result(req):
+        return positive(0x33, 0xC5, 0x00 if state["last"] in state["written"] else 0x01)
+
+    fake.on(bytes([0x34]), download, prefix=True)
     fake.on(bytes([0x36]), positive(0x36), prefix=True)
     fake.on(bytes([0x37]), positive(0x37))
     if checksum_supported:
-        fake.on(bytes([0x31, 0xC5]), positive(0x31, 0xC5), prefix=True)
-        fake.on(bytes([0x33, 0xC5]), positive(0x33, 0xC5, 0x00))
+        fake.on(bytes([0x31, 0xC5]), checksum_start, prefix=True)
+        fake.on(bytes([0x33, 0xC5]), checksum_result)
     else:
         fake.on(bytes([0x31, 0xC5]), negative(0x31, 0x12), prefix=True)
     fake.on(bytes([0x11, 0x01]), positive(0x11, 0x01))
@@ -143,12 +161,19 @@ class TestFlashSequence:
         assert erase0[2:8] == bytes([0x80, 0x00, 0x00, 0x80, 0x3F, 0xFF])
         assert fake.log.index(erase0) < fake.log.index(fake.requests(0x34)[0])
         # download for sector 1: addr 0x800000 size 0x4000
-        assert fake.requests(0x34)[0] == bytes([0x34, 0x80, 0, 0, 0x00, 0x00, 0x40, 0x00])
-        # transfer chunks: max block 0xFE → 253 data bytes each, total = 1 MB
-        tds = fake.requests(0x36)
-        assert all(len(t) - 1 <= 253 for t in tds)
-        assert sum(len(t) - 1 for t in tds) == me7.FLASH_SIZE
-        assert b"".join(t[1:] for t in tds) == rom
+        # data format 0x11 (Bosch compression + encryption); 0x00 is refused by the loader
+        assert fake.requests(0x34)[0] == bytes([0x34, 0x80, 0, 0, 0x11, 0x00, 0x40, 0x00])
+        # transfer messages: max block 0xFE → at most 253 data bytes each; each
+        # download's messages decode back to exactly that sector
+        assert all(len(t) - 1 <= 253 for t in fake.requests(0x36))
+        sectors, cur = [], None
+        for r in fake.log:
+            if r[0] == 0x34:
+                cur = []
+                sectors.append(cur)
+            elif r[0] == 0x36:
+                cur.append(r[1:])
+        assert b"".join(decode_download(m) for m in sectors) == rom
         # second login got the all-zero seed and still sent a key
         assert fake.log[first_session + 3] == bytes([0x27, 0x02, *sa2_me7(bytes(4))])
 
@@ -357,3 +382,70 @@ class TestBenchME75:
             await plat.start_programming_session()
         assert "no final answer" in str(ei.value) and "Nothing was written" in str(ei.value)
         assert not any(r[0] in (0x31, 0x34, 0x36) for r in fake.log)
+
+
+class TestIdentifySilentOption:
+    async def test_first_request_after_init_unanswered(self):
+        """ME7 loader after a 5-baud init at 0x01: the first request gets no reply."""
+        fake = script_ecu(FakeKLineInterface())
+        calls = {"n": 0}
+
+        def silent_once(req):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise InterfaceError("fake: timeout")
+            return positive(0x1A, req[1], *b"4B0906018CM ")
+
+        fake.rules.insert(0, Rule(bytes([0x1A, 0x87]), [silent_once]))
+        p = ME7Platform(fake, on_progress=quiet([]))
+        ident = await p.identify()
+        assert calls["n"] == 1
+        assert 0x87 not in ident.raw
+        assert 0x9B in ident.raw and ident.flash_status is not None
+
+    async def test_no_option_answers_raises(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x1A]), prefix=True)          # empty responses → timeout
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(InterfaceError):
+            await p.identify()
+
+
+class TestLookAhead:
+    async def test_matching_sectors_are_skipped(self):
+        boot = (0x800000, 0x804000, 0x806000, 0x808000)
+        fake = script_ecu(FakeKLineInterface(), matching=boot)
+        rom = make_rom()
+        msgs = []
+        p = ME7Platform(fake, on_progress=quiet(msgs))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        downloads = [int.from_bytes(r[1:4], "big") for r in fake.requests(0x34)]
+        erases = [int.from_bytes(r[2:5], "big") for r in fake.log if r[:2] == bytes([0x31, 0xC4])]
+        assert len(downloads) == 15 and not set(boot) & set(downloads)
+        assert erases == downloads
+        assert sum("unchanged, skipped" in m for m in msgs) == 4
+        assert any("15 sector(s) written, 4 unchanged" in m for m in msgs)
+
+    async def test_all_sectors_writes_matching_ones_too(self):
+        fake = script_ecu(FakeKLineInterface(), matching=(0x800000,))
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]), write_all=True)
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert len(fake.requests(0x34)) == 19
+
+    async def test_look_ahead_refusal_means_write(self):
+        fake = script_ecu(FakeKLineInterface())
+        rule = next(r for r in fake.rules if r.request == bytes([0x31, 0xC5]))
+        start, refused = rule.responses[0], []
+
+        def refuse_first_look_ahead(req):
+            if not refused:
+                refused.append(req)
+                return negative(0x31, 0x22)
+            return start(req)
+
+        rule.responses = [refuse_first_look_ahead]
+        rom = make_rom()
+        p = ME7Platform(fake, on_progress=quiet([]))
+        await p.flash(me7.split_into_sectors(rom), rom=rom)
+        assert int.from_bytes(fake.requests(0x34)[0][1:4], "big") == 0x800000
