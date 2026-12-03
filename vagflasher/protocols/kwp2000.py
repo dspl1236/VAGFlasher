@@ -43,6 +43,12 @@ ECU_PHYSICAL_ADDRESS = 0x01    # [VAG] engine control unit, also the KWP1281 add
 FASTINIT_PHYSICAL_TARGETS: tuple[int, ...] = (0x10, 0x01, 0x11)
 SLOWINIT_KWP2000_ADDRESS = 0x11    # [VAG] 5-baud init address that yields EF 8F
 SLOWINIT_HANDOFF_ADDRESS = 0x01    # [VAG] may answer KWP1281 first (keys 01 8A)
+# Default 5-baud order.  ME7 images come in two address-table shapes
+# (NefMoto docs/ME7-K-line-addresses.md): 0x01 = KWP1281 with 0x11 = KWP2000,
+# or 0x01 = KWP2000 directly and no 0x11 entry (bench 4B0906018CM: table at
+# flash 0x1BA80 holds 01, 33, 31).  Trying 0x01 first connects the second
+# shape at once; the first shape answers KWP1281 there and gets 0x11 next.
+SLOWINIT_AUTO_ORDER: tuple[int, ...] = (0x01, 0x11)
 
 # ── Key bytes [ISO 14230-2 §5.2.4.1, key byte 1 bit layout] ──────────────────
 # bit0 AL0 length in format byte, bit1 AL1 additional length byte,

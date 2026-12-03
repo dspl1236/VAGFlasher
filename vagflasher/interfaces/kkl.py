@@ -61,6 +61,7 @@ READ_POLL_S = 0.05            # fixed Serial.timeout; deadlines loop over it
 W5_IDLE_S = 0.300             # bus idle before the fast-init wake-up pattern
 TINIL_S = 0.025               # K-line low
 TWUP_S = 0.025                # K-line high before StartCommunication
+SLOW_RETRY_GAP_S = 2.0        # before the next 5-baud address (generous; not measured)
 W4_S = 0.030                  # key byte 2 -> inverted key byte 2 (25..50 ms)
 SLOW_BIT_S = 0.200            # 5 baud
 P3_MIN_S = 0.0                # extra gap before a request; the bench ECU needs none
@@ -121,7 +122,7 @@ class KKLInterface(BaseInterface):
         baud: int = DEFAULT_BAUD,
         init: str = "fast",
         targets: tuple[int, ...] = kwp.FASTINIT_PHYSICAL_TARGETS,
-        slow_address: int = kwp.SLOWINIT_KWP2000_ADDRESS,
+        slow_address: int | None = None,
         tester_address: int = kwp.TESTER_ADDRESS,
         p3_s: float = P3_MIN_S,
     ):
@@ -260,8 +261,23 @@ class KKLInterface(BaseInterface):
         return bytes(kb)
 
     async def five_baud_init(self, address: int | None = None) -> bytes:
-        addr = self.slow_address if address is None else address
-        kb = await self._locked(self._slow_init, addr)
+        """5-baud init at ``address``, else ``slow_address``, else each of
+        ``kwp.SLOWINIT_AUTO_ORDER`` until one answers KWP2000."""
+        if address is None:
+            address = self.slow_address
+        order = (address,) if address is not None else kwp.SLOWINIT_AUTO_ORDER
+        errors = []
+        for i, addr in enumerate(order):
+            if i:
+                await asyncio.sleep(SLOW_RETRY_GAP_S)   # let a refused wake time out
+            try:
+                kb = await self._locked(self._slow_init, addr)
+                break
+            except KKLError as e:
+                errors.append(str(e))
+                log.info("%s", e)
+        else:
+            raise KKLError("; ".join(errors) if len(errors) > 1 else errors[0])
         self.ecu_address = addr
         self._apply_key_bytes(kb)
         log.info("KKL: 5-baud init at 0x%02X, key bytes %s (KW %d)", addr, kb.hex(" "), kwp_keyword(kb))

@@ -162,9 +162,11 @@ common = [
     click.option("--dll",       default=None,  help="J2534 DLL path (auto-detected if omitted)"),
     click.option("--init",      default="fast", type=click.Choice(["fast", "slow"]),
                  help="K-line init (ME7): fast init (default) or 5-baud init (address: --slow-address)"),
-    click.option("--slow-address", default="0x11", callback=lambda c, p, v: int(v, 0), show_default=True,
-                 help="KKL 5-baud init address. An ME7 loader left waiting by an unfinished flash "
-                      "answers only a 5-baud init at 0x01 (bench, 4B0906018CM)"),
+    click.option("--slow-address", default="auto",
+                 callback=lambda c, p, v: None if v == "auto" else int(v, 0), show_default=True,
+                 help="KKL 5-baud init address; auto tries 0x01 then 0x11 (ME7 images answer "
+                      "KWP2000 at one or the other). An ME7 loader left waiting by an unfinished "
+                      "flash answers only at 0x01 (bench, 4B0906018CM)"),
     click.option("--port",      default="auto",
                  help="Serial port for --interface cerberus (default: auto-detect by USB VID/PID + INFO "
                       "probe) or --interface kkl (default: the one FTDI/CH340 port)"),
