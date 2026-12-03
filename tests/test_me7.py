@@ -1,9 +1,11 @@
 """ME7 platform against the scripted FakeKLineInterface."""
 import pytest
 
-from tests.fake_kline import DROP, PENDING, FakeKLineInterface, negative, positive
+from tests.fake_kline import DROP, PENDING, FakeKLineInterface, Rule, negative, positive
+from vagflasher.interfaces.base import InterfaceError
 from vagflasher.platforms import me7
 from vagflasher.platforms.me7 import ME7FlashError, ME7Platform
+from vagflasher.protocols.bosch_transfer import decode_download
 from vagflasher.protocols.sa2 import sa2_me7
 
 PN = b"8D0907551M"
@@ -143,12 +145,19 @@ class TestFlashSequence:
         assert erase0[2:8] == bytes([0x80, 0x00, 0x00, 0x80, 0x3F, 0xFF])
         assert fake.log.index(erase0) < fake.log.index(fake.requests(0x34)[0])
         # download for sector 1: addr 0x800000 size 0x4000
-        assert fake.requests(0x34)[0] == bytes([0x34, 0x80, 0, 0, 0x00, 0x00, 0x40, 0x00])
-        # transfer chunks: max block 0xFE → 253 data bytes each, total = 1 MB
-        tds = fake.requests(0x36)
-        assert all(len(t) - 1 <= 253 for t in tds)
-        assert sum(len(t) - 1 for t in tds) == me7.FLASH_SIZE
-        assert b"".join(t[1:] for t in tds) == rom
+        # data format 0x11 (Bosch compression + encryption); 0x00 is refused by the loader
+        assert fake.requests(0x34)[0] == bytes([0x34, 0x80, 0, 0, 0x11, 0x00, 0x40, 0x00])
+        # transfer messages: max block 0xFE → at most 253 data bytes each; each
+        # download's messages decode back to exactly that sector
+        assert all(len(t) - 1 <= 253 for t in fake.requests(0x36))
+        sectors, cur = [], None
+        for r in fake.log:
+            if r[0] == 0x34:
+                cur = []
+                sectors.append(cur)
+            elif r[0] == 0x36:
+                cur.append(r[1:])
+        assert b"".join(decode_download(m) for m in sectors) == rom
         # second login got the all-zero seed and still sent a key
         assert fake.log[first_session + 3] == bytes([0x27, 0x02, *sa2_me7(bytes(4))])
 
@@ -357,3 +366,30 @@ class TestBenchME75:
             await plat.start_programming_session()
         assert "no final answer" in str(ei.value) and "Nothing was written" in str(ei.value)
         assert not any(r[0] in (0x31, 0x34, 0x36) for r in fake.log)
+
+
+class TestIdentifySilentOption:
+    async def test_first_request_after_init_unanswered(self):
+        """ME7 loader after a 5-baud init at 0x01: the first request gets no reply."""
+        fake = script_ecu(FakeKLineInterface())
+        calls = {"n": 0}
+
+        def silent_once(req):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise InterfaceError("fake: timeout")
+            return positive(0x1A, req[1], *b"4B0906018CM ")
+
+        fake.rules.insert(0, Rule(bytes([0x1A, 0x87]), [silent_once]))
+        p = ME7Platform(fake, on_progress=quiet([]))
+        ident = await p.identify()
+        assert calls["n"] == 1
+        assert 0x87 not in ident.raw
+        assert 0x9B in ident.raw and ident.flash_status is not None
+
+    async def test_no_option_answers_raises(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x1A]), prefix=True)          # empty responses → timeout
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(InterfaceError):
+            await p.identify()

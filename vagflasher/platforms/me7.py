@@ -18,7 +18,8 @@ routines and the 0x85 baud byte are VAG extensions, see protocols/kwp2000.py):
   5. SecurityAccess again inside the programming session (the kernel may hand
      out an all-zero seed; the key is still sent).
   6. Per flash sector:  EraseFlash 0x31 C4 → poll 0x33 C4 → RequestDownload
-     0x34 → TransferData 0x36 … → RequestTransferExit 0x37 →
+     0x34 (data format 0x11: Bosch RLE + XOR, see protocols/bosch_transfer)
+     → TransferData 0x36 … → RequestTransferExit 0x37 →
      ValidateFlashChecksum 0x31 C5 / 0x33 C5.
   7. ECUReset 0x11 0x01; the ECU runs the RAM kernel until a full power cycle.
 
@@ -51,6 +52,7 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 
 from ..interfaces.base import BaseInterface, InterfaceError
 from ..protocols import kwp2000 as kwp
+from ..protocols.bosch_transfer import DATA_FORMAT_BOSCH, encode_download
 from ..protocols.kwp2000 import NRC, FlashStatus, IdentOption, KWPResponse, Session
 from ..protocols.sa2 import sa2_me7
 
@@ -310,10 +312,22 @@ class ME7Platform:
     # ── Identification ──────────────────────────────────────────────────────
 
     async def identify(self) -> ECUIdentity:
-        """Read the identification options; tolerant of options the ECU rejects."""
+        """Read the identification options; tolerant of options the ECU rejects
+        or leaves unanswered.  The ME7 loader, woken by a 5-baud init at 0x01
+        after an unfinished flash, drops the first request after the init
+        without a reply (bench, 4B0906018CM, 2026-12-02); only if no option
+        answers at all is the link treated as dead."""
         ident = ECUIdentity()
+        answered = 0
+        last_err: InterfaceError | None = None
         for opt in IDENT_OPTIONS:
-            resp = await self._send(kwp.req_read_ecu_identification(opt))
+            try:
+                resp = await self._send(kwp.req_read_ecu_identification(opt))
+            except InterfaceError as e:
+                self._log(f"ident 0x{int(opt):02X}: no reply ({e})")
+                last_err = e
+                continue
+            answered += 1
             if not resp.ok:
                 self._log(f"ident 0x{int(opt):02X}: NRC {resp.nrc_name()}")
                 continue
@@ -334,6 +348,8 @@ class ME7Platform:
                 ident.apply_0x9b(value)
             elif opt == IdentOption.FLASH_STATUS and len(value) >= 4:
                 ident.flash_status = FlashStatus.parse(value)
+        if not answered and last_err is not None:
+            raise last_err
         self.identity = ident
         for line in ident.lines():
             self._log(line)
@@ -461,22 +477,24 @@ class ME7Platform:
         raise ME7FlashError("EraseFlash did not complete in time")
 
     async def request_download(self, block: FlashBlock) -> None:
-        resp = await self._send(kwp.req_request_download(block.address, block.size), timeout_ms=5000)
+        # The ME7 loader refuses data format 0x00 (NRC 0x40) and takes 0x11,
+        # Bosch compression + encryption (bench, 4B0906018CM, 2026-12-02).
+        resp = await self._send(kwp.req_request_download(block.address, block.size, DATA_FORMAT_BOSCH),
+                                timeout_ms=5000)
         self._assert_ok(resp, f"RequestDownload 0x{block.address:06X}")
         if resp.data:
             self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
 
     async def transfer(self, block: FlashBlock, label: str, progress: Progress | None = None,
                        task=None) -> None:
-        chunk_len = max(1, min(self.max_block_size, kwp.MAX_PAYLOAD) - 1)
+        max_data = max(1, min(self.max_block_size, kwp.MAX_PAYLOAD) - 1)
         off = 0
-        while off < block.size:
-            chunk = block.data[off:off + chunk_len]
-            resp = await self._send(kwp.req_transfer_data(chunk), timeout_ms=5000)
+        for msg, n in encode_download(block.data, max_data):
+            resp = await self._send(kwp.req_transfer_data(msg), timeout_ms=5000)
             self._assert_ok(resp, f"TransferData {label} @ +0x{off:05X}")
-            off += len(chunk)
+            off += n
             if progress is not None:
-                progress.advance(task, len(chunk))
+                progress.advance(task, n)
         resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
         self._assert_ok(resp, f"RequestTransferExit {label}")
 
