@@ -273,3 +273,11 @@ def test_eeprom_without_ssc_setup_reads_ff():
     fake = FakeBSL()
     ldr = connected(fake)
     assert ldr.read_eeprom(16) == bytes([0xFF]) * 16
+
+
+def test_programming_record_decode():
+    ee = bytearray(512)
+    page = bytes.fromhex("01 02 56 41 47 46 4c 41 00 63 47 01 00 00 83 fd")   # bench 4B0906018CM
+    ee[0x1E0:0x1F0] = page
+    ee[0x1F0:0x200] = page[:8] + b"\x80" + page[9:]
+    assert bsl.programming_record(bytes(ee)) == [(30, "VAGFLA", False), (31, "VAGFLA", True)]

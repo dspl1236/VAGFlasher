@@ -97,6 +97,25 @@ EEPROM_CS_BIT = 7               # P4.7, active low
 EE_READ = 0x03
 EEPROM_95040_SIZE = 512
 
+# 95040 pages 30 and 31 (16 bytes each): flash tool code at bytes 2..7, the
+# programming ("death") flag in bit 7 of byte 8 (P0602 / VAG 16986 while set).
+# Source: nyetwurk, NefMoto/NefMotoOpenSource issue #5.  Bench 4B0906018CM:
+# "VAGFLA" and 00 after a K-line flash with VAGFlasher.
+PROGRAMMING_RECORD_PAGES = (30, 31)
+
+
+def programming_record(eeprom: bytes) -> list[tuple[int, str, bool]]:
+    """(page, tool code, flag set) for pages 30 and 31 of a 95040 image."""
+    out = []
+    for page in PROGRAMMING_RECORD_PAGES:
+        rec = eeprom[page * 16:page * 16 + 16]
+        if len(rec) < 9:
+            continue
+        code = "".join(chr(c) if 32 <= c < 127 else "." for c in rec[2:8])
+        out.append((page, code, bool(rec[8] & 0x80)))
+    return out
+
+
 MASK_ROM = (0x000000, 0x8000)     # 32 KB internal ROM, readable in BSL mode
 EXT_FLASH = (0x800000, 0x100000)  # AM29F800BB on the ME7.5 boards
 

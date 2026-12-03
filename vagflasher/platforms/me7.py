@@ -116,6 +116,16 @@ IDENT_9B_RECORD_LEN = 46
 PROGRAMMING_SESSION_PENDING_S = 15.0
 
 
+# Programming ("death") flag: bit 7 of byte 8 of 95040 pages 30 and 31, the
+# byte after the 6-character flash tool code; set by the kernel's 0x27 login,
+# stored as P0602 / VAG 16986 if it stays set.  The kernel clears it after
+# three matching 0x33 C5 results in a row with no RequestUpload open; on the
+# bench these three ranges, as separate checks, were enough (and a pair was
+# not).  Source: nyetwurk, NefMoto/NefMotoOpenSource issue #5 (ME7.5
+# 4B0906018CH / 06A906032NL, RAM-kernel disassembly and bench).
+CLOSE_CHECKSUM_RANGES = ((0x804000, 0x805FFF), (0x806000, 0x807FFF), (0x808000, 0x80FFFF))
+
+
 @dataclass
 class FlashBlock:
     """One flash sector: absolute ECU address and its data."""
@@ -547,6 +557,44 @@ class ME7Platform:
         except InterfaceError:
             self._log("No reply to ECUReset (normal if the ECU restarted). Power-cycle the ECU.")
 
+    async def close_programming(self, blocks: list[FlashBlock]) -> bool:
+        """Three matching 0x31/0x33 C5 checksums over ``CLOSE_CHECKSUM_RANGES``,
+        which clear the programming flag the kernel login set.  ``blocks`` must
+        hold the data now in the flash for those ranges.  Never raises on a
+        mismatch: returns False and says so."""
+        image = {b.address: b for b in blocks}
+        for start, end in CLOSE_CHECKSUM_RANGES:
+            data = bytearray()
+            addr = start
+            while addr <= end and addr in image:
+                data += image[addr].data
+                addr = image[addr].end + 1
+            if len(data) < end - start + 1:
+                data = bytearray()
+                for b in blocks:                      # ranges inside one larger sector
+                    if b.address <= start and b.end >= end:
+                        data = bytearray(b.data[start - b.address:end - b.address + 1])
+            if len(data) < end - start + 1:
+                self._log(f"  closing checksum 0x{start:06X}-0x{end:06X}: not covered by the file")
+                return False
+            ok = await self.sector_checksum(FlashBlock(start, bytes(data[:end - start + 1])),
+                                            strict=False)
+            if not ok:
+                self._log(f"  closing checksum 0x{start:06X}-0x{end:06X} did not match: the "
+                          "programming flag may stay set (P0602); flash the full file again")
+                return False
+        self._log("  Closing checksums matched (clears the programming flag).")
+        return True
+
+    async def clear_programming_flag(self, blocks: list[FlashBlock]) -> bool:
+        """Programming session + login, then only the closing checksums."""
+        if self.identity is None:
+            await self.identify()
+        await self.start_programming_session()
+        ok = await self.close_programming(blocks)
+        await self.ecu_reset()
+        return ok
+
     # ── Top-level operations ───────────────────────────────────────────────
 
     async def flash(self, blocks: list[FlashBlock], rom: bytes | None = None) -> None:
@@ -566,6 +614,23 @@ class ME7Platform:
         if not self._unlocked:
             raise ME7FlashError("Not unlocked; refusing to erase")
 
+        try:
+            skipped = await self._write_blocks(blocks)
+        except Exception:
+            self._log("Flash failed; trying the closing checksums anyway.")
+            try:
+                await self.close_programming(blocks)
+            except Exception as e:                  # the link may be gone
+                self._log(f"  closing checksums not possible: {e}")
+            raise
+        written = len(blocks) - skipped
+        self._log(f"{written} sector(s) written, {skipped} unchanged.")
+        await self.close_programming(blocks)
+        self._log("Resetting ECU.")
+        await self.ecu_reset()
+
+    async def _write_blocks(self, blocks: list[FlashBlock]) -> int:
+        """Look-ahead, erase, write, verify each block; returns the skip count."""
         total = sum(b.size for b in blocks)
         with Progress(SpinnerColumn(), TextColumn("  Writing"), BarColumn(),
                       TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
@@ -589,9 +654,7 @@ class ME7Platform:
                     self._log(f"  {label}: written and verified.")
                 else:
                     self._log(f"  {label}: written.")
-        written = len(blocks) - skipped
-        self._log(f"{written} sector(s) written, {skipped} unchanged. Resetting ECU.")
-        await self.ecu_reset()
+        return skipped
 
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
         """RequestUpload 0x35 → TransferData 0x36 (bare) … → 0x37.

@@ -128,6 +128,17 @@ flashing. If the security key is refused the tool stops before any erase.
 StartDiagnosticSession 0x85 refused with NRC 0x22 means the engine is turning:
 engine off, ignition on.
 
+**Programming flag (P0602 / 16986).** The kernel's login sets bit 7 of byte 8
+on 95040 pages 30/31 (after the flash tool code); the kernel clears it only
+after three matching `33 C5` checksums in a row with no upload open
+(nyetwurk, NefMoto/NefMotoOpenSource issue #5). With the look-ahead, changed
+sectors alternate mismatch/match, so every flash now ends with three closing
+checksums over 0x804000–0x805FFF, 0x806000–0x807FFF and 0x808000–0x80FFFF,
+also after a failed write. `vagflasher clear-flag FILE` runs only those
+(programming session, login, three checksums; FILE must be what the ECU
+holds). `bsl read --what eeprom` prints the flag. Bench 4B0906018CM after a
+VAGFlasher flash: tool code `VAGFLA`, flag clear.
+
 **Status of each part:**
 
 | Part | Status |
