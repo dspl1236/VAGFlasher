@@ -355,6 +355,10 @@ class TestBenchME75:
         assert sa2_me7(bytes.fromhex("49 03 51 3e")) == bytes.fromhex("3d 47 2c e4")
         assert sa2_me7(bytes.fromhex("bf 2f b9 7e")) == bytes.fromhex("a1 58 4f 78")
 
+    def test_sa2_me7_bench_vector_me711(self):
+        """Seed/key pair accepted by the ME7.1.1 07K906032S (67 02 34), 2026-12-04."""
+        assert sa2_me7(bytes.fromhex("2b af 56 75")) == bytes.fromhex("0b 1f b8 50")
+
     @pytest.mark.asyncio
     async def test_security_refused_in_standard_session_continues_to_0x85(self):
         fake = script_ecu(FakeKLineInterface())
