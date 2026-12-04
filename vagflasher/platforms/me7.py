@@ -111,6 +111,30 @@ SEED_LOCKOUT_HINT = (
     "the ECU and retry")
 
 
+class UploadRefused(ME7FlashError):
+    """RequestUpload answered NRC 0x52 / 0x53 (address or length not served)."""
+
+    def __init__(self, nrc: int, msg: str):
+        super().__init__(msg)
+        self.nrc = nrc
+
+
+UPLOAD_REFUSED_NRCS = (NRC.CANNOT_UPLOAD_FROM_SPECIFIED_ADDRESS, NRC.CANNOT_UPLOAD_NUMBER_OF_BYTES)
+ME711_UPLOAD_CHUNK = 0x10000    # largest piece the bench 07K served below 0x0F0000
+MIN_UPLOAD_CHUNK = 0x400
+
+
+def merge_gaps(gaps) -> list[tuple[int, int]]:
+    """Merge adjacent (address, size, ...) pieces into (address, size) runs."""
+    runs: list[list[int]] = []
+    for a, n, *_ in sorted(gaps):
+        if runs and runs[-1][0] + runs[-1][1] == a:
+            runs[-1][1] += n
+        else:
+            runs.append([a, n])
+    return [(a, n) for a, n in runs]
+
+
 class ME7SecurityNotAvailable(ME7FlashError):
     """requestSeed was refused in the standard session.  Some ECUs only
     serve SecurityAccess inside the programming kernel: the bench ME7.5
@@ -336,6 +360,7 @@ class ME7Platform:
         self._on_progress = on_progress or (lambda msg: console.print(f"  {msg}"))
         self.identity: ECUIdentity | None = None
         self.max_block_size = kwp.DEFAULT_MAX_BLOCK_SIZE
+        self.read_gaps: list[tuple[int, int, int]] = []
         self.security_level = 0x01
         self._unlocked = False
         self._session = Session.STANDARD
@@ -738,31 +763,68 @@ class ME7Platform:
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
         """RequestUpload 0x35 → TransferData 0x36 (bare) … → 0x37.
         ME7.5: the programming session (PROVISIONAL; the A4's kernel refused
-        uploads).  ME7.1.1: login in the default session, then the development
-        session 0x86 — bench 07K906032S 2026-12-04 refused 10 85 <baud> with
-        NRC 0x12 and served RequestUpload in 0x86 (75 3F, 63-byte blocks)."""
+        uploads), one upload.  ME7.1.1: login in the default session, then the
+        development session 0x86 — bench 07K906032S 2026-12-04 refused 10 85
+        <baud> with NRC 0x12 and served RequestUpload in 0x86 (75 3F, 63-byte
+        blocks) — read in ME711_UPLOAD_CHUNK pieces, see _read_piecewise."""
         if self.identity is None:
             await self.identify()
+        self.read_gaps = []
         if self.variant == "me711":
             await self.start_development_session()
         else:
             await self.start_programming_session()
-        resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
-        self._assert_ok(resp, "RequestUpload")
-        if resp.data:
-            self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
-        out = bytearray()
         with Progress(SpinnerColumn(), TextColumn("  Reading"), BarColumn(),
                       TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
                       console=console, transient=True) as progress:
             task = progress.add_task("", total=size)
-            while len(out) < size:
-                resp = await self._send(kwp.req_transfer_data(), timeout_ms=5000)
-                self._assert_ok(resp, f"TransferData(read) @ +0x{len(out):06X}")
-                if not resp.data:
-                    raise ME7FlashError("TransferData(read) returned no data")
-                out += resp.data
-                progress.advance(task, len(resp.data))
+            if self.variant != "me711":
+                return await self._upload(address, size, lambda n: progress.advance(task, n))
+            return await self._read_piecewise(address, size, lambda n: progress.advance(task, n))
+
+    async def _read_piecewise(self, address: int, size: int, advance) -> bytes:
+        """Uploads of at most ME711_UPLOAD_CHUNK; a piece refused with NRC 0x52
+        or 0x53 is halved down to MIN_UPLOAD_CHUNK, then left as 0xFF and
+        recorded in ``read_gaps``.  Bench 07K906032S: one 0x010000+0xF0000
+        upload got 0x53; 64 KB pieces worked up to 0x0F0000, then smaller ones
+        to 0x0F7BFF; 0x0F7C00-0x0FFFFF and 0x000000-0x00FFFF were refused."""
+        out = bytearray([0xFF]) * size
+        end = address + size
+        pending = [(a, min(ME711_UPLOAD_CHUNK, end - a)) for a in range(address, end, ME711_UPLOAD_CHUNK)]
+        while pending:
+            a, n = pending.pop(0)
+            try:
+                out[a - address:a - address + n] = await self._upload(a, n, advance)
+            except UploadRefused as e:
+                if n > MIN_UPLOAD_CHUNK:
+                    h = n // 2
+                    pending[0:0] = [(a, h), (a + h, n - h)]
+                    continue
+                self.read_gaps.append((a, n, e.nrc))
+                advance(n)
+        if sum(n for _, n, _ in self.read_gaps) == size:
+            raise ME7FlashError(f"RequestUpload refused for the whole range 0x{address:06X}+0x{size:X}")
+        if self.read_gaps:
+            self._log(f"WARNING: {len(self.read_gaps)} piece(s) refused by the ECU, filled with 0xFF: "
+                      + ", ".join(f"0x{a:06X}-0x{a + n - 1:06X}" for a, n in merge_gaps(self.read_gaps)))
+        return bytes(out)
+
+    async def _upload(self, address: int, size: int, advance) -> bytes:
+        """One RequestUpload / TransferData… / RequestTransferExit."""
+        resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
+        if not resp.ok and resp.nrc in UPLOAD_REFUSED_NRCS:
+            raise UploadRefused(resp.nrc, f"RequestUpload 0x{address:06X}+0x{size:X}: NRC {resp.nrc_name()}")
+        self._assert_ok(resp, "RequestUpload")
+        if resp.data:
+            self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
+        out = bytearray()
+        while len(out) < size:
+            resp = await self._send(kwp.req_transfer_data(), timeout_ms=5000)
+            self._assert_ok(resp, f"TransferData(read) @ 0x{address + len(out):06X}")
+            if not resp.data:
+                raise ME7FlashError("TransferData(read) returned no data")
+            out += resp.data
+            advance(len(resp.data))
         resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
         self._assert_ok(resp, "RequestTransferExit(read)")
         return bytes(out[:size])

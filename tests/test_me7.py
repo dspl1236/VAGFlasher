@@ -608,3 +608,67 @@ class TestME711Read:
         assert data == chunk * 2
         assert fake.requests(0x10) == [bytes([0x10, 0x86])]
         assert [r[:2] for r in fake.requests(0x27)] == [bytes([0x27, 0x01]), bytes([0x27, 0x02])]
+
+
+class TestME711Piecewise:
+    """Uploads above a size limit get 0x53, a forbidden range gets 0x52 (as the
+    bench 07K did around 0x0F7C00)."""
+
+    def ecu(self, *, max_size: int, forbidden_from: int):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), positive(0x27, 0x01, *SEED))
+        fake.on(bytes([0x27, 0x02, *KEY]), positive(0x27, 0x02, 0x34))
+        fake.on(bytes([0x10, 0x86]), positive(0x10, 0x86))
+        st = {"addr": 0, "left": 0}
+
+        def upload(req):
+            a = int.from_bytes(req[1:4], "big")
+            n = int.from_bytes(req[5:8], "big")
+            if a + n > forbidden_from and a >= forbidden_from:
+                return negative(0x35, 0x52)
+            if n > max_size or a + n > forbidden_from:
+                return negative(0x35, 0x53)
+            st.update(addr=a, left=n)
+            return positive(0x35, 0x3F)
+
+        def transfer(req):
+            n = min(0x3E, st["left"])
+            data = bytes((st["addr"] + i) & 0xFF for i in range(n))
+            st["addr"] += n
+            st["left"] -= n
+            return positive(0x36, *data)
+
+        fake.on(bytes([0x35]), upload, prefix=True)
+        fake.on(bytes([0x36]), transfer)
+        fake.on(bytes([0x37]), positive(0x37))
+        p = ME7Platform(fake, variant="me711", on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="07K906032S")
+        return fake, p
+
+    @pytest.mark.asyncio
+    async def test_halves_and_records_gaps(self):
+        fake, p = self.ecu(max_size=0x1000, forbidden_from=0x3C00)
+        data = await p.read_ecu(0x0000, 0x4000)
+        assert data[:0x3C00] == bytes(i & 0xFF for i in range(0x3C00))
+        assert data[0x3C00:] == b"\xFF" * 0x400
+        assert me7.merge_gaps(p.read_gaps) == [(0x3C00, 0x400)]
+
+    @pytest.mark.asyncio
+    async def test_whole_range_refused_raises(self):
+        fake, p = self.ecu(max_size=0x1000, forbidden_from=0)
+        with pytest.raises(ME7FlashError, match="whole range"):
+            await p.read_ecu(0x0000, 0x800)
+
+    @pytest.mark.asyncio
+    async def test_me75_single_upload_unchanged(self):
+        fake = script_ecu(FakeKLineInterface())
+        fake.on(bytes([0x35]), positive(0x35, 0x3F), prefix=True)
+        p = ME7Platform(fake, on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="8D0907551M")
+        with pytest.raises(ME7FlashError):     # script_ecu's 0x36 returns no data
+            await p.read_ecu(0x800000, 0x100)
+        assert len(fake.requests(0x35)) == 1
+
+
+def test_merge_gaps():
+    assert me7.merge_gaps([(0x10, 0x10, 0x52), (0x0, 0x10, 0x53), (0x40, 0x8, 0x52)]) == [(0x0, 0x20), (0x40, 0x8)]

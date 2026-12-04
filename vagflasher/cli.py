@@ -374,8 +374,13 @@ def read(ecu, interface, host, dll, init, slow_address, port, cerberus_bus, outp
         async with iface:
             platform = _make_platform(ecu, iface)
             data = await platform.read_ecu(addr, sz)
+            gaps = getattr(platform, "read_gaps", [])
         Path(output).write_bytes(data)
         console.print(f"\n[green]✓ Read complete: {output} ({len(data):,} bytes)[/green]")
+        if gaps:
+            from vagflasher.platforms.me7 import merge_gaps
+            runs = ", ".join(f"0x{a:06X}-0x{a + n - 1:06X}" for a, n in merge_gaps(gaps))
+            console.print(f"[yellow]The ECU refused {runs}; those bytes are 0xFF in the file.[/yellow]")
 
     _run(_go())
 
