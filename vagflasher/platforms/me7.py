@@ -95,10 +95,52 @@ class ME7FlashError(Exception):
     pass
 
 
+# ISO 3779 VIN: 17 characters, no I, O or Q.  ME7.1.1 answers ident 0x88 with
+# the VIN (bench 07K906032S, 2026-12-04: 0x88 and 0x90 both return it); the
+# ME7.5 benches refuse 0x88 with NRC 0x12.
+VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}")
+
+# SecurityAccess lockout (bench 07K906032S, 2026-12-04): after one seed is left
+# unanswered, every requestSeed in every session gets 7F 27 10 until the ECU is
+# power-cycled; 92 s of waiting did not clear it.  A fresh power-up gave a seed
+# in the default session and in 0x89.  So a seed must be answered at once, and a
+# general reject on requestSeed usually means "power-cycle first".
+SEED_LOCKOUT_HINT = (
+    "an ME7 rejects every seed request with general reject (7F 27 10) after a seed "
+    "was left unanswered or a key was refused, until it is power-cycled; power-cycle "
+    "the ECU and retry")
+
+
+class UploadRefused(ME7FlashError):
+    """RequestUpload answered NRC 0x52 / 0x53 (address or length not served)."""
+
+    def __init__(self, nrc: int, msg: str):
+        super().__init__(msg)
+        self.nrc = nrc
+
+
+UPLOAD_REFUSED_NRCS = (NRC.CANNOT_UPLOAD_FROM_SPECIFIED_ADDRESS, NRC.CANNOT_UPLOAD_NUMBER_OF_BYTES)
+ME711_UPLOAD_CHUNK = 0x10000    # largest piece the bench 07K served below 0x0F0000
+MIN_UPLOAD_CHUNK = 0x400
+
+
+def merge_gaps(gaps) -> list[tuple[int, int]]:
+    """Merge adjacent (address, size, ...) pieces into (address, size) runs."""
+    runs: list[list[int]] = []
+    for a, n, *_ in sorted(gaps):
+        if runs and runs[-1][0] + runs[-1][1] == a:
+            runs[-1][1] += n
+        else:
+            runs.append([a, n])
+    return [(a, n) for a, n in runs]
+
+
 class ME7SecurityNotAvailable(ME7FlashError):
     """requestSeed was refused in the standard session.  Some ECUs only
     serve SecurityAccess inside the programming kernel: the bench ME7.5
-    06AUNI032BT answers 7F 27 10 in sessions 0x81 and 0x86."""
+    06AUNI032BT answers 7F 27 10 in sessions 0x81 and 0x86.  Those probes left
+    seeds unanswered, so that 7F 27 10 may be the seed lockout rather than a
+    refusal (see SEED_LOCKOUT_HINT); not retested on a fresh power-up."""
 
 
 # [VAG] ident 0x9B on ME7.5 is a 46-byte record, not a bare string (bench
@@ -145,6 +187,7 @@ class FlashBlock:
 class ECUIdentity:
     part_number: str = ""
     software_number: str = ""
+    vin: str = ""                 # ident 0x88 on ME7.1.1 (07K906032S) is the VIN
     software_version: str = ""
     supplier_software_number: str = ""
     calibration_id: str = ""
@@ -197,6 +240,8 @@ class ECUIdentity:
             f"Supplier SW number : {self.supplier_software_number or '-'}",
             f"Calibration id     : {self.calibration_id or '-'}",
         ]
+        if self.vin:
+            out.insert(1, f"VIN                : {self.vin}")
         if self.program_id:
             out.append(f"Ident 0x87         : {self.program_id} (not a part number)")
         if self.coding or self.wsc:
@@ -315,6 +360,7 @@ class ME7Platform:
         self._on_progress = on_progress or (lambda msg: console.print(f"  {msg}"))
         self.identity: ECUIdentity | None = None
         self.max_block_size = kwp.DEFAULT_MAX_BLOCK_SIZE
+        self.read_gaps: list[tuple[int, int, int]] = []
         self.security_level = 0x01
         self._unlocked = False
         self._session = Session.STANDARD
@@ -390,7 +436,11 @@ class ME7Platform:
             if opt == IdentOption.VAG_SPARE_PART_NUMBER:
                 ident.apply_0x87(value)
             elif opt == IdentOption.VAG_ECU_SOFTWARE_NUMBER:
-                ident.software_number = kwp.ident_ascii(value)
+                text = kwp.ident_ascii(value)
+                if VIN_RE.fullmatch(text):
+                    ident.vin = text
+                else:
+                    ident.software_number = text
             elif opt == IdentOption.VAG_ECU_SOFTWARE_VERSION:
                 ident.software_version = kwp.ident_ascii(value)
             elif opt == IdentOption.SUPPLIER_ECU_SOFTWARE_NUMBER:
@@ -430,12 +480,16 @@ class ME7Platform:
 
     async def security_access(self) -> None:
         """SecurityAccess 0x27 with the ME7 key schedule (sa2_me7).
-        Aborts before any write when the key is refused."""
+        Aborts before any write when the key is refused.  The key goes out
+        right after the seed: an unanswered seed locks requestSeed until a
+        power cycle (SEED_LOCKOUT_HINT)."""
         resp = await self._send(kwp.req_security_access_seed(self.security_level))
+        hint = f" ({SEED_LOCKOUT_HINT})" if resp.nrc == NRC.GENERAL_REJECT else ""
         if not resp.ok and not self._unlocked and self._session == Session.STANDARD:
             raise ME7SecurityNotAvailable(
-                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}")
-        self._assert_ok(resp, "SecurityAccess requestSeed")
+                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}{hint}")
+        if not resp.ok:
+            raise ME7FlashError(f"SecurityAccess requestSeed failed: NRC {resp.nrc_name()}{hint}")
         if not resp.data or resp.data[0] != self.security_level:
             raise ME7FlashError(f"SecurityAccess: unexpected seed reply {resp.data.hex()}")
         seed = resp.data[1:]
@@ -452,12 +506,23 @@ class ME7Platform:
             raise ME7FlashError(
                 f"SecurityAccess key refused: NRC {resp.nrc_name()}. "
                 "Nothing has been written. The ME7 key schedule uses table index 0x3F "
-                "(PROVISIONAL); if this ECU uses another index the flash cannot proceed."
+                "(PROVISIONAL); if this ECU uses another index the flash cannot proceed. "
+                "The ECU now refuses seed requests until it is power-cycled."
             )
         if len(resp.data) < 2 or resp.data[1] != kwp.SECURITY_ACCESS_GRANTED:
             raise ME7FlashError(f"SecurityAccess: key not accepted, reply {resp.data.hex()}")
         self._unlocked = True
         self._log("Security access granted.")
+
+    async def start_development_session(self) -> None:
+        """Default-session login, then StartDiagnosticSession 0x86 (ME7.1.1
+        read path; 0x86 answers 7F 10 33 before the login)."""
+        self._log("Security access (standard session)...")
+        await self.security_access()
+        self._log("Starting development session (0x86)...")
+        resp = await self._send(kwp.req_start_diagnostic_session(Session.DEVELOPMENT), timeout_ms=5000)
+        self._assert_ok(resp, "StartDiagnosticSession(development)")
+        self._session = Session.DEVELOPMENT
 
     async def start_programming_session(self) -> None:
         """Standard-session login → 0x10 0x85 <baud> → link check → login again."""
@@ -697,28 +762,69 @@ class ME7Platform:
 
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
         """RequestUpload 0x35 → TransferData 0x36 (bare) … → 0x37.
-        Uses the programming session.  PROVISIONAL: some ME7.1.1 images are
-        reported to serve RequestUpload only in the development session (0x86);
-        not verified here."""
+        ME7.5: the programming session (PROVISIONAL; the A4's kernel refused
+        uploads), one upload.  ME7.1.1: login in the default session, then the
+        development session 0x86 — bench 07K906032S 2026-12-04 refused 10 85
+        <baud> with NRC 0x12 and served RequestUpload in 0x86 (75 3F, 63-byte
+        blocks) — read in ME711_UPLOAD_CHUNK pieces, see _read_piecewise."""
         if self.identity is None:
             await self.identify()
-        await self.start_programming_session()
-        resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
-        self._assert_ok(resp, "RequestUpload")
-        if resp.data:
-            self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
-        out = bytearray()
+        self.read_gaps = []
+        if self.variant == "me711":
+            await self.start_development_session()
+        else:
+            await self.start_programming_session()
         with Progress(SpinnerColumn(), TextColumn("  Reading"), BarColumn(),
                       TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
                       console=console, transient=True) as progress:
             task = progress.add_task("", total=size)
-            while len(out) < size:
-                resp = await self._send(kwp.req_transfer_data(), timeout_ms=5000)
-                self._assert_ok(resp, f"TransferData(read) @ +0x{len(out):06X}")
-                if not resp.data:
-                    raise ME7FlashError("TransferData(read) returned no data")
-                out += resp.data
-                progress.advance(task, len(resp.data))
+            if self.variant != "me711":
+                return await self._upload(address, size, lambda n: progress.advance(task, n))
+            return await self._read_piecewise(address, size, lambda n: progress.advance(task, n))
+
+    async def _read_piecewise(self, address: int, size: int, advance) -> bytes:
+        """Uploads of at most ME711_UPLOAD_CHUNK; a piece refused with NRC 0x52
+        or 0x53 is halved down to MIN_UPLOAD_CHUNK, then left as 0xFF and
+        recorded in ``read_gaps``.  Bench 07K906032S: one 0x010000+0xF0000
+        upload got 0x53; 64 KB pieces worked up to 0x0F0000, then smaller ones
+        to 0x0F7BFF; 0x0F7C00-0x0FFFFF and 0x000000-0x00FFFF were refused."""
+        out = bytearray([0xFF]) * size
+        end = address + size
+        pending = [(a, min(ME711_UPLOAD_CHUNK, end - a)) for a in range(address, end, ME711_UPLOAD_CHUNK)]
+        while pending:
+            a, n = pending.pop(0)
+            try:
+                out[a - address:a - address + n] = await self._upload(a, n, advance)
+            except UploadRefused as e:
+                if n > MIN_UPLOAD_CHUNK:
+                    h = n // 2
+                    pending[0:0] = [(a, h), (a + h, n - h)]
+                    continue
+                self.read_gaps.append((a, n, e.nrc))
+                advance(n)
+        if sum(n for _, n, _ in self.read_gaps) == size:
+            raise ME7FlashError(f"RequestUpload refused for the whole range 0x{address:06X}+0x{size:X}")
+        if self.read_gaps:
+            self._log(f"WARNING: {len(self.read_gaps)} piece(s) refused by the ECU, filled with 0xFF: "
+                      + ", ".join(f"0x{a:06X}-0x{a + n - 1:06X}" for a, n in merge_gaps(self.read_gaps)))
+        return bytes(out)
+
+    async def _upload(self, address: int, size: int, advance) -> bytes:
+        """One RequestUpload / TransferData… / RequestTransferExit."""
+        resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
+        if not resp.ok and resp.nrc in UPLOAD_REFUSED_NRCS:
+            raise UploadRefused(resp.nrc, f"RequestUpload 0x{address:06X}+0x{size:X}: NRC {resp.nrc_name()}")
+        self._assert_ok(resp, "RequestUpload")
+        if resp.data:
+            self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
+        out = bytearray()
+        while len(out) < size:
+            resp = await self._send(kwp.req_transfer_data(), timeout_ms=5000)
+            self._assert_ok(resp, f"TransferData(read) @ 0x{address + len(out):06X}")
+            if not resp.data:
+                raise ME7FlashError("TransferData(read) returned no data")
+            out += resp.data
+            advance(len(resp.data))
         resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
         self._assert_ok(resp, "RequestTransferExit(read)")
         return bytes(out[:size])

@@ -355,6 +355,10 @@ class TestBenchME75:
         assert sa2_me7(bytes.fromhex("49 03 51 3e")) == bytes.fromhex("3d 47 2c e4")
         assert sa2_me7(bytes.fromhex("bf 2f b9 7e")) == bytes.fromhex("a1 58 4f 78")
 
+    def test_sa2_me7_bench_vector_me711(self):
+        """Seed/key pair accepted by the ME7.1.1 07K906032S (67 02 34), 2026-12-04."""
+        assert sa2_me7(bytes.fromhex("2b af 56 75")) == bytes.fromhex("0b 1f b8 50")
+
     @pytest.mark.asyncio
     async def test_security_refused_in_standard_session_continues_to_0x85(self):
         fake = script_ecu(FakeKLineInterface())
@@ -517,3 +521,154 @@ class TestProgrammingFlag:
         p = ME7Platform(fake, on_progress=quiet([]))
         await p.start_programming_session()
         assert await p.close_programming(blocks) is True
+
+
+# Bench ME7.1.1 07K906032S over an FT232R KKL cable, 2026-12-04 (fast init,
+# keys EF 8F).  The VIN here is a made-up stand-in for the bench car's.
+BENCH_711_87 = bytes.fromhex("06 50 30 30 30 30 08 41 30 30 2e 30 30 30 ff")
+BENCH_711_9B = bytes.fromhex(
+    "30 37 4b 39 30 36 30 33 32 53 20 20 39 36 35 32 03 00 00 03 00 00 00 00"
+    "00 42 32 2e 35 6c 20 52 35 2f 34 56 20 20 20 20 20 20 47 20 20 20")
+FAKE_VIN = b"1VWAA0000AA000000"
+
+
+class TestBenchME711:
+    @pytest.mark.asyncio
+    async def test_identify_0x88_vin(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x1A, 0x87]), positive(0x1A, 0x87, *BENCH_711_87))
+        fake.on(bytes([0x1A, 0x88]), positive(0x1A, 0x88, *FAKE_VIN))
+        fake.on(bytes([0x1A, 0x89]), negative(0x1A, 0x12))
+        fake.on(bytes([0x1A, 0x94]), positive(0x1A, 0x94, *b"1037383589"))
+        fake.on(bytes([0x1A, 0x9B]), positive(0x1A, 0x9B, *BENCH_711_9B))
+        fake.on(bytes([0x1A, 0x9C]), positive(0x1A, 0x9C, 0x00, 0x01, 0x01, 0x02))
+        ident = await ME7Platform(fake, variant="me711").identify()
+        assert ident.vin == FAKE_VIN.decode()
+        assert ident.software_number == ""
+        assert ident.part_number == "07K906032S"
+        assert ident.software_version == "9652"
+        assert ident.supplier_software_number == "1037383589"
+        lines = ident.lines()
+        assert f"VIN                : {FAKE_VIN.decode()}" in lines
+        assert "Software number    : -" in lines
+
+    def test_non_vin_0x88_stays_software_number(self):
+        assert not me7.VIN_RE.fullmatch("0261207931")
+        assert not me7.VIN_RE.fullmatch("1VWAA0000AA00000O")   # O is not a VIN character
+
+
+class TestSeedLockout:
+    """A seed left unanswered locks requestSeed (7F 27 10) until a power cycle."""
+
+    @pytest.mark.asyncio
+    async def test_general_reject_in_standard_session_hints_power_cycle(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x10))
+        with pytest.raises(me7.ME7SecurityNotAvailable, match="power-cycle"):
+            await ME7Platform(fake).security_access()
+
+    @pytest.mark.asyncio
+    async def test_other_nrc_has_no_hint(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x11))
+        with pytest.raises(me7.ME7SecurityNotAvailable) as e:
+            await ME7Platform(fake).security_access()
+        assert "power-cycle" not in str(e.value)
+
+    @pytest.mark.asyncio
+    async def test_key_sent_right_after_seed(self):
+        fake = script_ecu(FakeKLineInterface())
+        await ME7Platform(fake).security_access()
+        reqs = [r[:2] for r in fake.requests(0x27)]
+        assert reqs == [bytes([0x27, 0x01]), bytes([0x27, 0x02])]
+
+    @pytest.mark.asyncio
+    async def test_key_refused_says_power_cycle(self):
+        fake = script_ecu(FakeKLineInterface(), key_nrc=0x35)
+        with pytest.raises(ME7FlashError, match="power-cycled"):
+            await ME7Platform(fake).security_access()
+
+
+class TestME711Read:
+    """ME7.1.1 reads in the development session (bench 07K906032S, 2026-12-04)."""
+
+    @pytest.mark.asyncio
+    async def test_read_uses_session_0x86(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), positive(0x27, 0x01, *SEED))
+        fake.on(bytes([0x27, 0x02, *KEY]), positive(0x27, 0x02, 0x34))
+        fake.on(bytes([0x10, 0x86]), positive(0x10, 0x86))
+        fake.on(bytes([0x35]), positive(0x35, 0x3F), prefix=True)
+        chunk = bytes(range(64))[:0x20]
+        fake.on(bytes([0x36]), positive(0x36, *chunk))
+        fake.on(bytes([0x37]), positive(0x37))
+        p = ME7Platform(fake, variant="me711", on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="07K906032S")
+        data = await p.read_ecu(0x800000, 0x40)
+        assert data == chunk * 2
+        assert fake.requests(0x10) == [bytes([0x10, 0x86])]
+        assert [r[:2] for r in fake.requests(0x27)] == [bytes([0x27, 0x01]), bytes([0x27, 0x02])]
+
+
+class TestME711Piecewise:
+    """Uploads above a size limit get 0x53, a forbidden range gets 0x52 (as the
+    bench 07K did around 0x0F7C00)."""
+
+    def ecu(self, *, max_size: int, forbidden_from: int):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), positive(0x27, 0x01, *SEED))
+        fake.on(bytes([0x27, 0x02, *KEY]), positive(0x27, 0x02, 0x34))
+        fake.on(bytes([0x10, 0x86]), positive(0x10, 0x86))
+        st = {"addr": 0, "left": 0}
+
+        def upload(req):
+            a = int.from_bytes(req[1:4], "big")
+            n = int.from_bytes(req[5:8], "big")
+            if a + n > forbidden_from and a >= forbidden_from:
+                return negative(0x35, 0x52)
+            if n > max_size or a + n > forbidden_from:
+                return negative(0x35, 0x53)
+            st.update(addr=a, left=n)
+            return positive(0x35, 0x3F)
+
+        def transfer(req):
+            n = min(0x3E, st["left"])
+            data = bytes((st["addr"] + i) & 0xFF for i in range(n))
+            st["addr"] += n
+            st["left"] -= n
+            return positive(0x36, *data)
+
+        fake.on(bytes([0x35]), upload, prefix=True)
+        fake.on(bytes([0x36]), transfer)
+        fake.on(bytes([0x37]), positive(0x37))
+        p = ME7Platform(fake, variant="me711", on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="07K906032S")
+        return fake, p
+
+    @pytest.mark.asyncio
+    async def test_halves_and_records_gaps(self):
+        fake, p = self.ecu(max_size=0x1000, forbidden_from=0x3C00)
+        data = await p.read_ecu(0x0000, 0x4000)
+        assert data[:0x3C00] == bytes(i & 0xFF for i in range(0x3C00))
+        assert data[0x3C00:] == b"\xFF" * 0x400
+        assert me7.merge_gaps(p.read_gaps) == [(0x3C00, 0x400)]
+
+    @pytest.mark.asyncio
+    async def test_whole_range_refused_raises(self):
+        fake, p = self.ecu(max_size=0x1000, forbidden_from=0)
+        with pytest.raises(ME7FlashError, match="whole range"):
+            await p.read_ecu(0x0000, 0x800)
+
+    @pytest.mark.asyncio
+    async def test_me75_single_upload_unchanged(self):
+        fake = script_ecu(FakeKLineInterface())
+        fake.on(bytes([0x35]), positive(0x35, 0x3F), prefix=True)
+        p = ME7Platform(fake, on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="8D0907551M")
+        with pytest.raises(ME7FlashError):     # script_ecu's 0x36 returns no data
+            await p.read_ecu(0x800000, 0x100)
+        assert len(fake.requests(0x35)) == 1
+
+
+def test_merge_gaps():
+    assert me7.merge_gaps([(0x10, 0x10, 0x52), (0x0, 0x10, 0x53), (0x40, 0x8, 0x52)]) == [(0x0, 0x20), (0x40, 0x8)]
