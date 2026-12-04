@@ -517,3 +517,69 @@ class TestProgrammingFlag:
         p = ME7Platform(fake, on_progress=quiet([]))
         await p.start_programming_session()
         assert await p.close_programming(blocks) is True
+
+
+# Bench ME7.1.1 07K906032S over an FT232R KKL cable, 2026-12-04 (fast init,
+# keys EF 8F).  The VIN here is a made-up stand-in for the bench car's.
+BENCH_711_87 = bytes.fromhex("06 50 30 30 30 30 08 41 30 30 2e 30 30 30 ff")
+BENCH_711_9B = bytes.fromhex(
+    "30 37 4b 39 30 36 30 33 32 53 20 20 39 36 35 32 03 00 00 03 00 00 00 00"
+    "00 42 32 2e 35 6c 20 52 35 2f 34 56 20 20 20 20 20 20 47 20 20 20")
+FAKE_VIN = b"1VWAA0000AA000000"
+
+
+class TestBenchME711:
+    @pytest.mark.asyncio
+    async def test_identify_0x88_vin(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x1A, 0x87]), positive(0x1A, 0x87, *BENCH_711_87))
+        fake.on(bytes([0x1A, 0x88]), positive(0x1A, 0x88, *FAKE_VIN))
+        fake.on(bytes([0x1A, 0x89]), negative(0x1A, 0x12))
+        fake.on(bytes([0x1A, 0x94]), positive(0x1A, 0x94, *b"1037383589"))
+        fake.on(bytes([0x1A, 0x9B]), positive(0x1A, 0x9B, *BENCH_711_9B))
+        fake.on(bytes([0x1A, 0x9C]), positive(0x1A, 0x9C, 0x00, 0x01, 0x01, 0x02))
+        ident = await ME7Platform(fake, variant="me711").identify()
+        assert ident.vin == FAKE_VIN.decode()
+        assert ident.software_number == ""
+        assert ident.part_number == "07K906032S"
+        assert ident.software_version == "9652"
+        assert ident.supplier_software_number == "1037383589"
+        lines = ident.lines()
+        assert f"VIN                : {FAKE_VIN.decode()}" in lines
+        assert "Software number    : -" in lines
+
+    def test_non_vin_0x88_stays_software_number(self):
+        assert not me7.VIN_RE.fullmatch("0261207931")
+        assert not me7.VIN_RE.fullmatch("1VWAA0000AA00000O")   # O is not a VIN character
+
+
+class TestSeedLockout:
+    """A seed left unanswered locks requestSeed (7F 27 10) until a power cycle."""
+
+    @pytest.mark.asyncio
+    async def test_general_reject_in_standard_session_hints_power_cycle(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x10))
+        with pytest.raises(me7.ME7SecurityNotAvailable, match="power-cycle"):
+            await ME7Platform(fake).security_access()
+
+    @pytest.mark.asyncio
+    async def test_other_nrc_has_no_hint(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x11))
+        with pytest.raises(me7.ME7SecurityNotAvailable) as e:
+            await ME7Platform(fake).security_access()
+        assert "power-cycle" not in str(e.value)
+
+    @pytest.mark.asyncio
+    async def test_key_sent_right_after_seed(self):
+        fake = script_ecu(FakeKLineInterface())
+        await ME7Platform(fake).security_access()
+        reqs = [r[:2] for r in fake.requests(0x27)]
+        assert reqs == [bytes([0x27, 0x01]), bytes([0x27, 0x02])]
+
+    @pytest.mark.asyncio
+    async def test_key_refused_says_power_cycle(self):
+        fake = script_ecu(FakeKLineInterface(), key_nrc=0x35)
+        with pytest.raises(ME7FlashError, match="power-cycled"):
+            await ME7Platform(fake).security_access()

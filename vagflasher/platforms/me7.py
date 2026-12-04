@@ -95,10 +95,28 @@ class ME7FlashError(Exception):
     pass
 
 
+# ISO 3779 VIN: 17 characters, no I, O or Q.  ME7.1.1 answers ident 0x88 with
+# the VIN (bench 07K906032S, 2026-12-04: 0x88 and 0x90 both return it); the
+# ME7.5 benches refuse 0x88 with NRC 0x12.
+VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}")
+
+# SecurityAccess lockout (bench 07K906032S, 2026-12-04): after one seed is left
+# unanswered, every requestSeed in every session gets 7F 27 10 until the ECU is
+# power-cycled; 92 s of waiting did not clear it.  A fresh power-up gave a seed
+# in the default session and in 0x89.  So a seed must be answered at once, and a
+# general reject on requestSeed usually means "power-cycle first".
+SEED_LOCKOUT_HINT = (
+    "an ME7 rejects every seed request with general reject (7F 27 10) after a seed "
+    "was left unanswered or a key was refused, until it is power-cycled; power-cycle "
+    "the ECU and retry")
+
+
 class ME7SecurityNotAvailable(ME7FlashError):
     """requestSeed was refused in the standard session.  Some ECUs only
     serve SecurityAccess inside the programming kernel: the bench ME7.5
-    06AUNI032BT answers 7F 27 10 in sessions 0x81 and 0x86."""
+    06AUNI032BT answers 7F 27 10 in sessions 0x81 and 0x86.  Those probes left
+    seeds unanswered, so that 7F 27 10 may be the seed lockout rather than a
+    refusal (see SEED_LOCKOUT_HINT); not retested on a fresh power-up."""
 
 
 # [VAG] ident 0x9B on ME7.5 is a 46-byte record, not a bare string (bench
@@ -145,6 +163,7 @@ class FlashBlock:
 class ECUIdentity:
     part_number: str = ""
     software_number: str = ""
+    vin: str = ""                 # ident 0x88 on ME7.1.1 (07K906032S) is the VIN
     software_version: str = ""
     supplier_software_number: str = ""
     calibration_id: str = ""
@@ -197,6 +216,8 @@ class ECUIdentity:
             f"Supplier SW number : {self.supplier_software_number or '-'}",
             f"Calibration id     : {self.calibration_id or '-'}",
         ]
+        if self.vin:
+            out.insert(1, f"VIN                : {self.vin}")
         if self.program_id:
             out.append(f"Ident 0x87         : {self.program_id} (not a part number)")
         if self.coding or self.wsc:
@@ -390,7 +411,11 @@ class ME7Platform:
             if opt == IdentOption.VAG_SPARE_PART_NUMBER:
                 ident.apply_0x87(value)
             elif opt == IdentOption.VAG_ECU_SOFTWARE_NUMBER:
-                ident.software_number = kwp.ident_ascii(value)
+                text = kwp.ident_ascii(value)
+                if VIN_RE.fullmatch(text):
+                    ident.vin = text
+                else:
+                    ident.software_number = text
             elif opt == IdentOption.VAG_ECU_SOFTWARE_VERSION:
                 ident.software_version = kwp.ident_ascii(value)
             elif opt == IdentOption.SUPPLIER_ECU_SOFTWARE_NUMBER:
@@ -430,12 +455,16 @@ class ME7Platform:
 
     async def security_access(self) -> None:
         """SecurityAccess 0x27 with the ME7 key schedule (sa2_me7).
-        Aborts before any write when the key is refused."""
+        Aborts before any write when the key is refused.  The key goes out
+        right after the seed: an unanswered seed locks requestSeed until a
+        power cycle (SEED_LOCKOUT_HINT)."""
         resp = await self._send(kwp.req_security_access_seed(self.security_level))
+        hint = f" ({SEED_LOCKOUT_HINT})" if resp.nrc == NRC.GENERAL_REJECT else ""
         if not resp.ok and not self._unlocked and self._session == Session.STANDARD:
             raise ME7SecurityNotAvailable(
-                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}")
-        self._assert_ok(resp, "SecurityAccess requestSeed")
+                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}{hint}")
+        if not resp.ok:
+            raise ME7FlashError(f"SecurityAccess requestSeed failed: NRC {resp.nrc_name()}{hint}")
         if not resp.data or resp.data[0] != self.security_level:
             raise ME7FlashError(f"SecurityAccess: unexpected seed reply {resp.data.hex()}")
         seed = resp.data[1:]
@@ -452,7 +481,8 @@ class ME7Platform:
             raise ME7FlashError(
                 f"SecurityAccess key refused: NRC {resp.nrc_name()}. "
                 "Nothing has been written. The ME7 key schedule uses table index 0x3F "
-                "(PROVISIONAL); if this ECU uses another index the flash cannot proceed."
+                "(PROVISIONAL); if this ECU uses another index the flash cannot proceed. "
+                "The ECU now refuses seed requests until it is power-cycled."
             )
         if len(resp.data) < 2 or resp.data[1] != kwp.SECURITY_ACCESS_GRANTED:
             raise ME7FlashError(f"SecurityAccess: key not accepted, reply {resp.data.hex()}")
