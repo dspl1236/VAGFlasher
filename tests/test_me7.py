@@ -587,3 +587,24 @@ class TestSeedLockout:
         fake = script_ecu(FakeKLineInterface(), key_nrc=0x35)
         with pytest.raises(ME7FlashError, match="power-cycled"):
             await ME7Platform(fake).security_access()
+
+
+class TestME711Read:
+    """ME7.1.1 reads in the development session (bench 07K906032S, 2026-12-04)."""
+
+    @pytest.mark.asyncio
+    async def test_read_uses_session_0x86(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), positive(0x27, 0x01, *SEED))
+        fake.on(bytes([0x27, 0x02, *KEY]), positive(0x27, 0x02, 0x34))
+        fake.on(bytes([0x10, 0x86]), positive(0x10, 0x86))
+        fake.on(bytes([0x35]), positive(0x35, 0x3F), prefix=True)
+        chunk = bytes(range(64))[:0x20]
+        fake.on(bytes([0x36]), positive(0x36, *chunk))
+        fake.on(bytes([0x37]), positive(0x37))
+        p = ME7Platform(fake, variant="me711", on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="07K906032S")
+        data = await p.read_ecu(0x800000, 0x40)
+        assert data == chunk * 2
+        assert fake.requests(0x10) == [bytes([0x10, 0x86])]
+        assert [r[:2] for r in fake.requests(0x27)] == [bytes([0x27, 0x01]), bytes([0x27, 0x02])]

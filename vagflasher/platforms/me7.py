@@ -489,6 +489,16 @@ class ME7Platform:
         self._unlocked = True
         self._log("Security access granted.")
 
+    async def start_development_session(self) -> None:
+        """Default-session login, then StartDiagnosticSession 0x86 (ME7.1.1
+        read path; 0x86 answers 7F 10 33 before the login)."""
+        self._log("Security access (standard session)...")
+        await self.security_access()
+        self._log("Starting development session (0x86)...")
+        resp = await self._send(kwp.req_start_diagnostic_session(Session.DEVELOPMENT), timeout_ms=5000)
+        self._assert_ok(resp, "StartDiagnosticSession(development)")
+        self._session = Session.DEVELOPMENT
+
     async def start_programming_session(self) -> None:
         """Standard-session login → 0x10 0x85 <baud> → link check → login again."""
         self._log("Security access (standard session)...")
@@ -727,12 +737,16 @@ class ME7Platform:
 
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
         """RequestUpload 0x35 → TransferData 0x36 (bare) … → 0x37.
-        Uses the programming session.  PROVISIONAL: some ME7.1.1 images are
-        reported to serve RequestUpload only in the development session (0x86);
-        not verified here."""
+        ME7.5: the programming session (PROVISIONAL; the A4's kernel refused
+        uploads).  ME7.1.1: login in the default session, then the development
+        session 0x86 — bench 07K906032S 2026-12-04 refused 10 85 <baud> with
+        NRC 0x12 and served RequestUpload in 0x86 (75 3F, 63-byte blocks)."""
         if self.identity is None:
             await self.identify()
-        await self.start_programming_session()
+        if self.variant == "me711":
+            await self.start_development_session()
+        else:
+            await self.start_programming_session()
         resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
         self._assert_ok(resp, "RequestUpload")
         if resp.data:
