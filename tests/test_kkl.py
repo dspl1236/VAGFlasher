@@ -159,6 +159,7 @@ def fake(monkeypatch):
     FakeSerial.reply_header = "mirror"
     FakeSerial.pending_first = False
     FakeSerial.slow_keys = bytes([0xEF, 0x8F])
+    FakeSerial.wake_address = 0x11
 
 
 class TestFastInit:
@@ -189,13 +190,36 @@ class TestFastInit:
         finally:
             run(iface.close())
 
-    def test_no_answer_raises_and_closes(self, fake):
+    def test_no_answer_raises_and_closes(self, fake, monkeypatch):
+        monkeypatch.setattr(kklmod, "SLOW_RETRY_GAP_S", 0)
         ports = fake(answers_at=set())
         iface = KKLInterface("COMX")
         with pytest.raises(KKLError) as ei:
             run(iface.open())
         assert "0x10" in str(ei.value) and "0x11" in str(ei.value)
+        assert "programming kernel" in str(ei.value)          # the 5-baud 0x01 fallback was tried
         assert ports[0].is_open is False
+
+    def test_kernel_wake_fallback(self, fake, monkeypatch):
+        """An ME7 left in its programming kernel ignores fast init and answers
+        5-baud at 0x01 (bench 06A906032DL, 4B0906018CM)."""
+        monkeypatch.setattr(kklmod, "SLOW_RETRY_GAP_S", 0)
+        fake(answers_at=set(), wake_address=0x01)
+        iface = KKLInterface("COMX")
+        run(iface.open())
+        try:
+            assert iface.woke_kernel is True
+            assert iface.init == "slow" and iface.slow_address == 0x01 and iface.ecu_address == 0x01
+        finally:
+            run(iface.close())
+
+    def test_kernel_fallback_off(self, fake, monkeypatch):
+        monkeypatch.setattr(kklmod, "SLOW_RETRY_GAP_S", 0)
+        fake(answers_at=set(), wake_address=0x01)
+        iface = KKLInterface("COMX", kernel_fallback=False)
+        with pytest.raises(KKLError) as ei:
+            run(iface.open())
+        assert "programming kernel" not in str(ei.value)
 
     def test_kb1_without_hb0_keeps_3_byte_header(self, fake):
         ports = fake(key_bytes=bytes([0x6B, 0x8F]))
