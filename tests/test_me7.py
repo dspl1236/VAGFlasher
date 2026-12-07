@@ -706,3 +706,47 @@ class TestME75Hints:
         p = ME7Platform(fake, on_progress=quiet([]))
         with pytest.raises(ME7FlashError, match="immobilizer not authenticated"):
             await p.start_programming_session()
+
+
+class TestTunedFileHints:
+    """06A906032RN with a Unitronic Uni2+ file, bench 2026-12-07."""
+
+    @staticmethod
+    def _result(blocks, main_ok=True, crc_ok=True):
+        from types import SimpleNamespace as NS
+        multi = NS(found=True, blocks=[NS(index=i, start=s, end=e, crc_ok=ok, neg_ok=ok, stored_crc=0x10,
+                                          calc_crc=0x11 if not ok else 0x10)
+                                       for i, (s, e, ok) in enumerate(blocks, 1)],
+                   all_ok=all(ok for _, _, ok in blocks))
+        return NS(main=NS(all_ok=main_ok), crc=NS(all_ok=crc_ok), multi=multi,
+                  all_ok=main_ok and crc_ok and multi.all_ok)
+
+    def test_failing_block_with_passing_twin_is_tolerated(self):
+        r = self._result([(0, 0x3FFF, False), (0x4000, 0x7FFF, True), (0, 0x3FFF, True)])
+        lines = me7.tolerated_multipoint_mismatches(r)
+        assert len(lines) == 1 and "block 1" in lines[0] and "0x800000-0x803FFF" in lines[0]
+
+    def test_no_twin_or_other_layer_bad_is_not_tolerated(self):
+        assert me7.tolerated_multipoint_mismatches(self._result([(0, 0x3FFF, False), (0x4000, 0x7FFF, True)])) == []
+        assert me7.tolerated_multipoint_mismatches(
+            self._result([(0, 0x3FFF, False), (0, 0x3FFF, True)], main_ok=False)) == []
+        assert me7.tolerated_multipoint_mismatches(           # both copies of an edited range fail
+            self._result([(0, 0x3FFF, False), (0, 0x3FFF, False)])) == []
+
+    def test_gate_passes_tolerated_file_unchanged(self, monkeypatch):
+        from vagflasher.platforms import me7_checksum
+        r = self._result([(0, 0x3FFF, False), (0, 0x3FFF, True)])
+        monkeypatch.setattr(me7_checksum, "check_image", lambda data: r)
+        monkeypatch.setattr(me7, "checksum_report", lambda res: ["report"])
+        data = b"\x01" * 16
+        out, lines = me7.checksum_gate(data, "check")
+        assert out is data and any("tolerated" in ln for ln in lines)
+
+    @pytest.mark.asyncio
+    async def test_kernel_refusing_upload_points_to_boot_mode(self):
+        fake = script_ecu(FakeKLineInterface())
+        fake.on(bytes([0x35]), negative(0x35, 0x11), prefix=True)
+        p = ME7Platform(fake, on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="06A906032RN")
+        with pytest.raises(ME7FlashError, match="bsl read"):
+            await p.read_ecu(0x800000, 0x100)
