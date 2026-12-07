@@ -304,6 +304,31 @@ def checksum_report(result) -> list[str]:
             for line in result.summary().splitlines()]
 
 
+def tolerated_multipoint_mismatches(result) -> list[str]:
+    """Multipoint blocks that fail while another block over the same range
+    passes, with the main checksum and CRC layers all correct.
+
+    06A906032RN carrying a Unitronic Uni2+ file (bench 2026-12-07): block 1
+    (0x800000-0x803FFF) stored one below its calculated value while block 3,
+    same range, matched; the ECU runs that exact file.  The twin shows the data
+    is intact, so the gate passes such a file and says so.  Returns one line per
+    tolerated block, or [] when anything else fails (then the gate refuses)."""
+    if not (result.main.all_ok and result.crc.all_ok and result.multi.found):
+        return []
+    blocks = result.multi.blocks
+    good = {(b.start, b.end) for b in blocks if b.crc_ok and b.neg_ok}
+    lines = []
+    for b in blocks:
+        if b.crc_ok and b.neg_ok:
+            continue
+        if (b.start, b.end) not in good:
+            return []
+        lines.append(f"multipoint block {b.index} (0x{FLASH_BASE + b.start:06X}-0x{FLASH_BASE + b.end:06X}) "
+                     f"stored 0x{b.stored_crc:08X}, calc 0x{b.calc_crc:08X}: tolerated, another block over "
+                     "the same range matches (seen in tuner files the ECU runs)")
+    return lines
+
+
 def checksum_gate(data: bytes, mode: str = "check") -> tuple[bytes, list[str]]:
     """The ME7 checksum gate in front of a flash.
 
@@ -322,6 +347,9 @@ def checksum_gate(data: bytes, mode: str = "check") -> tuple[bytes, list[str]]:
     lines = checksum_report(result)
     if result.all_ok:
         return data, lines
+    tolerated = tolerated_multipoint_mismatches(result)
+    if mode == "check" and tolerated:
+        return data, lines + tolerated
     if mode == "check":
         raise ME7FlashError(
             "ME7 checksums do not verify; flashing this file could leave the ECU unable to "
@@ -848,6 +876,12 @@ class ME7Platform:
     async def _upload(self, address: int, size: int, advance) -> bytes:
         """One RequestUpload / TransferData… / RequestTransferExit."""
         resp = await self._send(kwp.req_request_upload(address, size), timeout_ms=5000)
+        if not resp.ok and resp.nrc == NRC.SERVICE_NOT_SUPPORTED and self._session == Session.PROGRAMMING:
+            raise ME7FlashError(
+                "RequestUpload refused (NRC 0x11): this ECU's programming kernel does not serve reads. "
+                "Seen on a 06A906032RN carrying a Unitronic file (tuner read protection, bench 2026-12-07), "
+                "while a stock 06A906032DL kernel served the full 1 MB. Erase/write still work over K-line; "
+                "for a backup use boot mode (vagflasher bsl read --what flash).")
         if not resp.ok and resp.nrc in UPLOAD_REFUSED_NRCS:
             raise UploadRefused(resp.nrc, f"RequestUpload 0x{address:06X}+0x{size:X}: NRC {resp.nrc_name()}")
         self._assert_ok(resp, "RequestUpload")
