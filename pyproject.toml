@@ -18,11 +18,15 @@ dependencies = [
 
 [project.optional-dependencies]
 can     = ["python-can>=4.3", "aioisotp>=0.1"]
+gui     = ["PySide6>=6.5"]
 dev     = ["pytest", "pytest-asyncio", "ruff==0.15.10"]
 all     = ["vagflasher[can]"]
 
 [project.scripts]
 vagflasher = "vagflasher.cli:main"
+
+[project.gui-scripts]
+vagflasher-gui = "vagflasher.gui.app:main"
 
 [tool.setuptools.packages.find]
 include = ["vagflasher*"]

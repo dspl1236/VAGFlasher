@@ -89,6 +89,44 @@ vagflasher identify --ecu me7  --interface cerberus          # K-line head: PROV
 button runs step 5 for you with `--ecu me7` or `--ecu me711` taken from the
 loaded ROM; it only hands over a full 1 MB image with valid checksums.
 
+## Desktop GUI
+
+For flashing without the command line: `vagflasher-gui` (PySide6, an optional extra).
+
+```powershell
+pip install -e ".[gui]"
+vagflasher-gui
+```
+
+One window, ME7 for now: pick the ECU (ME7.1 / ME7.5 or ME7.1.1), the flash
+layout, the interface (KKL cable with its COM port, or J2534) and the K-line
+init, then:
+
+- **Identify**: part number, software number and version, supplier number,
+  VIN when the ECU reports one, the ident 0x9C flash status field by field
+  (only the immobilizer bit 0x02 is decoded; other set bits are shown as bits),
+  and hints the library draws from it (RAM kernel still running, immobilizer
+  not authenticated, kernel woken by the 5-baud fallback).
+- **Read / backup**: the whole flash to a file with live progress, over K-line
+  or in boot mode (flash, mask ROM or EEPROM). Ranges the ECU refuses are
+  listed and left 0xFF in the file.
+- **Flash**: pick a file; the checksum gate runs first (check, fix with a
+  `.csfixed` copy, or ignore) and its report is shown, tolerated multipoint
+  mismatches highlighted. After a confirmation the sector table shows each
+  sector as matched (unchanged, skipped), erasing, writing, written + verified.
+  K-line or boot mode.
+- **Programming flag**: the closing checksums alone (`clear-flag`).
+
+Every operation runs on a worker thread and calls the same library code as the
+CLI; the log pane shows the library's own messages, and errors keep the
+library's hints (seed lockout, login stub, immobilizer). **Cancel** stops at
+the next safe point until the first sector is erased; from then on it is
+refused and the write runs to the end. A cancelled read writes no file.
+
+PySide6 ships no 32-bit Windows wheels, and J2534 DLLs need a 32-bit Python
+(see Quick start), so in practice the GUI drives a KKL cable (K-line and boot
+mode); use the CLI for J2534.
+
 ## ME7 notes
 
 Read this before the first flash.
@@ -393,10 +431,13 @@ vagflasher/
 ## Development
 
 ```powershell
-pip install -e ".[dev]"
+pip install -e ".[dev,gui]"
 ruff check vagflasher/ tests/
 pytest
 ```
+
+The GUI tests run offscreen (`QT_QPA_PLATFORM=offscreen`, set by the tests)
+and are skipped when PySide6 is not installed.
 
 The tests run without hardware: a scripted fake K-line ECU plays back
 positive, negative, pending and link-drop replies, a scripted fake TP 2.0

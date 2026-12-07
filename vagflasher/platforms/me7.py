@@ -43,8 +43,9 @@ ECU.  No third-party flasher source code is included.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from rich.console import Console
@@ -93,6 +94,29 @@ IDENT_OPTIONS: tuple[IdentOption, ...] = (
 
 class ME7FlashError(Exception):
     pass
+
+
+class ME7Cancelled(ME7FlashError):
+    """The caller's cancel check asked to stop at a safe point (nothing erased)."""
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    """Structured progress for a front end (the GUI); the CLI uses rich instead.
+
+    ``op`` is ``"read"`` or ``"write"`` (byte progress: ``done`` of ``total``)
+    or ``"sector"`` (one flash sector changed ``state``: checking, matched,
+    erasing, writing, verified, written; ``index`` of ``count``, 1-based).
+    ``"committed"`` is sent once, just before the first erase: from then on
+    the flash is no longer intact and cancel is refused."""
+    op: str
+    done: int = 0
+    total: int = 0
+    index: int = 0
+    count: int = 0
+    address: int = 0
+    size: int = 0
+    state: str = ""
 
 
 # ISO 3779 VIN: 17 characters, no I, O or Q.  ME7.1.1 answers ident 0x88 with
@@ -273,6 +297,39 @@ class ECUIdentity:
         return out
 
 
+def flash_status_lines(fs: FlashStatus) -> list[str]:
+    """Ident 0x9C, field by field.  Only precondition bit 0x02 has a sourced
+    meaning (PRECONDITION_IMMO_NOT_AUTHENTICATED); other set bits are shown
+    as bits, not guessed at."""
+    out = [f"Flash consistency  : 0x{fs.consistency:02X}",
+           f"Flash attempts     : {fs.attempts} ({fs.successful} successful)",
+           f"Preconditions      : 0x{fs.preconditions:02X}"
+           + (" (none set)" if fs.preconditions == 0 else "")]
+    for bit in range(8):
+        mask = 1 << bit
+        if not fs.preconditions & mask:
+            continue
+        if mask == PRECONDITION_IMMO_NOT_AUTHENTICATED:
+            out.append(f"  bit 0x{mask:02X}          : immobilizer not authenticated")
+        else:
+            out.append(f"  bit 0x{mask:02X}          : set (meaning not documented)")
+    return out
+
+
+def identity_hints(ident: ECUIdentity) -> list[str]:
+    """What the ident alone says about the next flash or read attempt."""
+    hints = []
+    if ident.ram_kernel:
+        hints.append("The ECU is running its RAM programming kernel from an earlier attempt: "
+                     "power-cycle it before flashing.")
+    fs = ident.flash_status
+    if fs is not None and fs.preconditions & PRECONDITION_IMMO_NOT_AUTHENTICATED:
+        hints.append("Immobilizer not authenticated (0x9C preconditions bit 0x02): the programming "
+                     "session (10 85) will be refused. Flash in the car with the cluster present, "
+                     "turn the immobilizer off in the EEPROM on the bench, or use boot mode.")
+    return hints
+
+
 def normalize_part_number(pn: str) -> str:
     return re.sub(r"[^0-9A-Z]", "", pn.upper())
 
@@ -396,6 +453,8 @@ class ME7Platform:
         force: bool = False,
         on_progress: Callable[[str], None] | None = None,
         write_all: bool = False,
+        on_event: Callable[[ProgressEvent], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ):
         self.iface = interface
         self.variant = variant.lower()
@@ -403,6 +462,9 @@ class ME7Platform:
         self.force = force
         self.write_all = write_all
         self._on_progress = on_progress or (lambda msg: console.print(f"  {msg}"))
+        self._on_event = on_event
+        self._cancel_check = cancel_check
+        self.committed = False          # True from the first erase on: cancel is refused
         self.identity: ECUIdentity | None = None
         self.max_block_size = kwp.DEFAULT_MAX_BLOCK_SIZE
         self.read_gaps: list[tuple[int, int, int]] = []
@@ -412,6 +474,35 @@ class ME7Platform:
 
     def _log(self, msg: str) -> None:
         self._on_progress(msg)
+
+    def _event(self, op: str, **kw) -> None:
+        if self._on_event is not None:
+            self._on_event(ProgressEvent(op, **kw))
+
+    def _check_cancel(self) -> None:
+        """Raise ME7Cancelled if the caller asked to stop.  Only called at points
+        where stopping leaves the flash as it was; never once an erase started."""
+        if self._cancel_check is not None and not self.committed and self._cancel_check():
+            raise ME7Cancelled("Cancelled; nothing was erased or written.")
+
+    @contextlib.contextmanager
+    def _byte_progress(self, op: str, total: int) -> Iterator[Callable[[int], None]]:
+        """An ``advance(n)`` for byte progress: ProgressEvents when the caller
+        gave ``on_event``, else a rich progress bar on the console."""
+        if self._on_event is not None:
+            done = [0]
+
+            def advance(n: int) -> None:
+                done[0] += n
+                self._event(op, done=min(done[0], total), total=total)
+            self._event(op, done=0, total=total)
+            yield advance
+            return
+        with Progress(SpinnerColumn(), TextColumn(f"  {'Reading' if op == 'read' else 'Writing'}"),
+                      BarColumn(), TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                      console=console, transient=True) as progress:
+            task = progress.add_task("", total=total)
+            yield lambda n: progress.advance(task, n)
 
     # ── Transport helpers ───────────────────────────────────────────────────
 
@@ -463,6 +554,7 @@ class ME7Platform:
         answered = 0
         last_err: InterfaceError | None = None
         for opt in IDENT_OPTIONS:
+            self._check_cancel()
             try:
                 resp = await self._send(kwp.req_read_ecu_identification(opt))
             except InterfaceError as e:
@@ -665,16 +757,16 @@ class ME7Platform:
         if resp.data:
             self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
 
-    async def transfer(self, block: FlashBlock, label: str, progress: Progress | None = None,
-                       task=None) -> None:
+    async def transfer(self, block: FlashBlock, label: str,
+                       advance: Callable[[int], None] | None = None) -> None:
         max_data = max(1, min(self.max_block_size, kwp.MAX_PAYLOAD) - 1)
         off = 0
         for msg, n in encode_download(block.data, max_data):
             resp = await self._send(kwp.req_transfer_data(msg), timeout_ms=5000)
             self._assert_ok(resp, f"TransferData {label} @ +0x{off:05X}")
             off += n
-            if progress is not None:
-                progress.advance(task, n)
+            if advance is not None:
+                advance(n)
         resp = await self._send(kwp.req_request_transfer_exit(), timeout_ms=5000)
         self._assert_ok(resp, f"RequestTransferExit {label}")
 
@@ -758,6 +850,7 @@ class ME7Platform:
         """Programming session + login, then only the closing checksums."""
         if self.identity is None:
             await self.identify()
+        self._check_cancel()
         await self.start_programming_session()
         ok = await self.close_programming(blocks)
         await self.ecu_reset()
@@ -778,14 +871,17 @@ class ME7Platform:
 
         self._log(f"ME7 flash: {len(blocks)} sectors, {sum(b.size for b in blocks) // 1024} KB, "
                   f"variant {self.variant}, layout {self.layout}")
+        self._check_cancel()
         await self.start_programming_session()
         if not self._unlocked:
             raise ME7FlashError("Not unlocked; refusing to erase")
 
         try:
             skipped = await self._write_blocks(blocks)
-        except Exception:
-            self._log("Flash failed; trying the closing checksums anyway.")
+        except Exception as e:
+            self._log("Cancelled before any erase; running the closing checksums."
+                      if isinstance(e, ME7Cancelled) else
+                      "Flash failed; trying the closing checksums anyway.")
             try:
                 await self.close_programming(blocks)
             except Exception as e:                  # the link may be gone
@@ -800,28 +896,42 @@ class ME7Platform:
     async def _write_blocks(self, blocks: list[FlashBlock]) -> int:
         """Look-ahead, erase, write, verify each block; returns the skip count."""
         total = sum(b.size for b in blocks)
-        with Progress(SpinnerColumn(), TextColumn("  Writing"), BarColumn(),
-                      TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-                      console=console, transient=True) as progress:
-            task = progress.add_task("", total=total)
+        n = len(blocks)
+        with self._byte_progress("write", total) as advance:
             skipped = 0
             for i, block in enumerate(blocks, 1):
-                label = f"sector {i}/{len(blocks)} 0x{block.address:06X} ({block.size // 1024}KB)"
+                label = f"sector {i}/{n} 0x{block.address:06X} ({block.size // 1024}KB)"
+
+                def sector(state: str, i=i, block=block) -> None:
+                    self._event("sector", index=i, count=n, address=block.address,
+                                size=block.size, state=state)
                 # Look ahead: a sector the ECU's checksum routine already
                 # matches against the file is left alone (no erase, no write).
-                if not self.write_all and await self.sector_checksum(block, strict=False):
-                    self._log(f"  {label}: unchanged, skipped.")
-                    skipped += 1
-                    progress.advance(task, block.size)
-                    continue
+                if not self.write_all:
+                    self._check_cancel()
+                    sector("checking")
+                    if await self.sector_checksum(block, strict=False):
+                        self._log(f"  {label}: unchanged, skipped.")
+                        sector("matched")
+                        skipped += 1
+                        advance(block.size)
+                        continue
+                self._check_cancel()
+                if not self.committed:
+                    self.committed = True
+                    self._event("committed")
                 self._log(f"Erasing {label}...")
+                sector("erasing")
                 await self.erase(block)
                 await self.request_download(block)
-                await self.transfer(block, label, progress, task)
+                sector("writing")
+                await self.transfer(block, label, advance)
                 if await self.verify_checksum(block):
                     self._log(f"  {label}: written and verified.")
+                    sector("verified")
                 else:
                     self._log(f"  {label}: written.")
+                    sector("written")
         return skipped
 
     async def read_ecu(self, address: int = FLASH_BASE, size: int = FLASH_SIZE) -> bytes:
@@ -834,17 +944,15 @@ class ME7Platform:
         if self.identity is None:
             await self.identify()
         self.read_gaps = []
+        self._check_cancel()
         if self.variant == "me711":
             await self.start_development_session()
         else:
             await self.start_programming_session()
-        with Progress(SpinnerColumn(), TextColumn("  Reading"), BarColumn(),
-                      TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
-                      console=console, transient=True) as progress:
-            task = progress.add_task("", total=size)
+        with self._byte_progress("read", size) as advance:
             if self.variant != "me711":
-                return await self._upload(address, size, lambda n: progress.advance(task, n))
-            return await self._read_piecewise(address, size, lambda n: progress.advance(task, n))
+                return await self._upload(address, size, advance)
+            return await self._read_piecewise(address, size, advance)
 
     async def _read_piecewise(self, address: int, size: int, advance) -> bytes:
         """Uploads of at most ME711_UPLOAD_CHUNK; a piece refused with NRC 0x52
@@ -856,6 +964,7 @@ class ME7Platform:
         end = address + size
         pending = [(a, min(ME711_UPLOAD_CHUNK, end - a)) for a in range(address, end, ME711_UPLOAD_CHUNK)]
         while pending:
+            self._check_cancel()
             a, n = pending.pop(0)
             try:
                 out[a - address:a - address + n] = await self._upload(a, n, advance)
@@ -889,6 +998,7 @@ class ME7Platform:
             self.max_block_size = resp.data[0] or kwp.DEFAULT_MAX_BLOCK_SIZE
         out = bytearray()
         while len(out) < size:
+            self._check_cancel()
             resp = await self._send(kwp.req_transfer_data(), timeout_ms=5000)
             self._assert_ok(resp, f"TransferData(read) @ 0x{address + len(out):06X}")
             if not resp.data:

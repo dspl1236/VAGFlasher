@@ -472,56 +472,31 @@ def bsl():
 @click.option("--output", required=True, help="Output .bin path")
 def bsl_read(port, what, address, size, baud, output):
     """Read the flash or mask ROM through the bootstrap loader."""
-    import serial
-
-    from vagflasher.interfaces.kkl import find_port
     from vagflasher.platforms import c167_bsl as B
+    from vagflasher.platforms import me7_bsl
 
-    if what == "flash":
-        addr, length = B.EXT_FLASH
-    elif what == "maskrom":
-        addr, length = B.MASK_ROM
-    elif what == "eeprom":
-        addr, length = None, B.EEPROM_95040_SIZE
-    else:
+    addr = length = None
+    if what == "range":
         if address is None or size is None:
             raise click.UsageError("--what range needs --address and --size")
         addr, length = int(address, 16), int(size, 16)
-    if port == "auto":
-        port = find_port()
-    try:
-        ser = serial.Serial(port, B.BSL_BAUD, timeout=0.05)
-    except (serial.SerialException, OSError) as e:
-        raise click.ClickException(f"cannot open {port}: {e}") from e
-    try:
-        ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
-        ldr.connect()
-        if baud != B.BSL_BAUD:
-            try:
-                B.baud_plan(baud)
-            except ValueError as e:
-                raise click.UsageError(str(e)) from e
-            ldr.set_baud(baud)
-        last = [-1]
+    if baud != B.BSL_BAUD:
+        try:
+            B.baud_plan(baud)
+        except ValueError as e:
+            raise click.UsageError(str(e)) from e
+    last = [-1]
 
-        def progress(done, total):
-            pct = done * 100 // total
-            if pct != last[0] and pct % 5 == 0:
-                last[0] = pct
-                console.print(f"  {pct:3d}%  {done:#x}/{total:#x}")
-        if what == "eeprom":
-            console.print(f"Reading the {length} B EEPROM over the SSC at {ser.baudrate} baud")
-            ldr.eeprom_init()
-            data = ldr.read_eeprom(length, progress=progress)
-        else:
-            if addr >= 0x10000:               # outside internal ROM/RAM/SFRs: external bus
-                ldr.configure_bus()
-            console.print(f"Reading {length:#x} bytes from {addr:#08x} at {ser.baudrate} baud")
-            data = ldr.read(addr, length, progress=progress)
+    def progress(done, total):
+        pct = done * 100 // total
+        if pct != last[0] and pct % 5 == 0:
+            last[0] = pct
+            console.print(f"  {pct:3d}%  {done:#x}/{total:#x}")
+    try:
+        with me7_bsl.loader(port, baud, log=lambda m: console.print(f"  {m}")) as ldr:
+            data = me7_bsl.read_target(ldr, what, addr, length, progress=progress)
     except B.BSLError as e:
         raise click.ClickException(str(e)) from e
-    finally:
-        ser.close()
     Path(output).write_bytes(data)
     console.print(f"[green]Wrote {output} ({len(data):,} bytes)[/green]")
     if what == "eeprom":
@@ -556,11 +531,8 @@ def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore
     """
     import datetime
 
-    import serial
-
-    from vagflasher.interfaces.kkl import find_port
     from vagflasher.platforms import c167_bsl as B
-    from vagflasher.platforms import me7
+    from vagflasher.platforms import me7, me7_bsl
 
     data = Path(bin_file).read_bytes()
     if fix_checksums and ignore_checksums:
@@ -570,11 +542,10 @@ def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore
     try:
         me7.validate_rom(data)
         image, report = me7.checksum_gate(data, mode)
-        sizes = me7.SECTOR_LAYOUTS[layout]
     except me7.ME7FlashError as e:
         raise click.ClickException(str(e)) from e
-    except KeyError:
-        raise click.ClickException(f"unknown layout {layout!r}") from None
+    if layout not in me7.SECTOR_LAYOUTS:
+        raise click.ClickException(f"unknown layout {layout!r}")
     for line in report:
         console.print(f"  {line}")
     src = Path(bin_file)
@@ -586,50 +557,16 @@ def bsl_write(bin_file, port, baud, layout, backup, force, fix_checksums, ignore
         B.baud_plan(baud)
     except ValueError as e:
         raise click.UsageError(str(e)) from e
-    if port == "auto":
-        port = find_port()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bpath = Path(backup) if backup else src.with_name(f"{src.stem}.backup-{stamp}.bin")
     try:
-        ser = serial.Serial(port, B.BSL_BAUD, timeout=0.05)
-    except (serial.SerialException, OSError) as e:
-        raise click.ClickException(f"cannot open {port}: {e}") from e
-    try:
-        ldr = B.C167BootLoader(ser, log=lambda m: console.print(f"  {m}"))
-        ldr.connect(flash=True)
-        if baud != B.BSL_BAUD:
-            ldr.set_baud(baud)
-        ldr.configure_bus()
-        addr, size = B.EXT_FLASH
-        if full_read:
-            console.print("Reading the current flash (backup)...")
-            current = ldr.read(addr, size)
-        else:
-            console.print("Comparing sector sums on the ECU...")
-            old, off = bytearray(image), 0
-            for sz in sizes:
-                a = addr + off
-                if ldr.sum_range(a, sz) != B.range_sum(image[off:off + sz]):
-                    old[off:off + sz] = ldr.read(a, sz)       # the sector as it is now
-                off += sz
-            current = bytes(old)
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        bpath = Path(backup) if backup else src.with_name(f"{src.stem}.backup-{stamp}.bin")
-        bpath.write_bytes(current)
-        console.print(f"  Backup saved: {bpath}")
-        on_ecu, in_file = me7.rom_part_numbers(current), me7.rom_part_numbers(image)
-        console.print(f"  ECU part number(s): {', '.join(on_ecu) or 'none found'}; "
-                      f"file: {', '.join(in_file) or 'none found'}")
-        if not force and on_ecu and in_file and not set(on_ecu) & set(in_file):
-            raise click.ClickException("part numbers differ; nothing written (--force to override)")
-        todo = B.changed_sectors(current, image, sizes)
-        console.print(f"{len(todo)} of {len(sizes)} sector(s) differ")
-        for i, (a, chunk) in enumerate(todo, 1):
-            console.print(f"  [{i}/{len(todo)}] 0x{a:06X} ({len(chunk) // 1024} KB): erase, program, verify")
-            ldr.write_sector(a, chunk)
+        with me7_bsl.loader(port, baud, flash=True, log=lambda m: console.print(f"  {m}")) as ldr:
+            me7_bsl.write_image(ldr, image, layout, bpath, force=force, full_read=full_read)
+    except me7_bsl.PartNumberMismatch as e:
+        raise click.ClickException(str(e)) from e
     except B.BSLError as e:
         raise click.ClickException(f"{e}. The backup (if saved) holds the flash as it was; "
                                    "boot mode still works, so retry or write the backup back.") from e
-    finally:
-        ser.close()
     console.print("[green]Boot-mode write complete and verified.[/green] Remove the boot-pin "
                   "ground and power-cycle the ECU.")
 
