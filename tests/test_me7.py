@@ -672,3 +672,37 @@ class TestME711Piecewise:
 
 def test_merge_gaps():
     assert me7.merge_gaps([(0x10, 0x10, 0x52), (0x0, 0x10, 0x53), (0x40, 0x8, 0x52)]) == [(0x0, 0x20), (0x40, 0x8)]
+
+
+class TestME75Hints:
+    """06A906032DL bench 2026-12-05: SecurityAccess stub outside the kernel;
+    10 85 refused with 0x22 while preconditions bit 0x02 (immobilizer) is set."""
+
+    @pytest.mark.asyncio
+    async def test_stub_login_hint(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x11))
+        with pytest.raises(me7.ME7SecurityNotAvailable, match="programming kernel"):
+            await ME7Platform(fake).security_access()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pre, want", [(0x02, "immobilizer not authenticated"), (0x00, "engine speed")])
+    async def test_programming_refusal_reason_from_identity(self, pre, want):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x11))
+        fake.on(bytes([0x10, 0x85]), negative(0x10, 0x22), prefix=True)
+        p = ME7Platform(fake, on_progress=quiet([]))
+        p.identity = me7.ECUIdentity(part_number="06A906032DL",
+                                     flash_status=me7.FlashStatus(0, 2, 2, pre))
+        with pytest.raises(ME7FlashError, match=want):
+            await p.start_programming_session()
+
+    @pytest.mark.asyncio
+    async def test_programming_refusal_reads_0x9c_when_unknown(self):
+        fake = FakeKLineInterface()
+        fake.on(bytes([0x27, 0x01]), negative(0x27, 0x11))
+        fake.on(bytes([0x10, 0x85]), negative(0x10, 0x22), prefix=True)
+        fake.on(bytes([0x1A, 0x9C]), positive(0x1A, 0x9C, 0x00, 0x02, 0x02, 0x02))
+        p = ME7Platform(fake, on_progress=quiet([]))
+        with pytest.raises(ME7FlashError, match="immobilizer not authenticated"):
+            await p.start_programming_session()

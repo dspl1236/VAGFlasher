@@ -105,6 +105,23 @@ VIN_RE = re.compile(r"[A-HJ-NPR-Z0-9]{17}")
 # power-cycled; 92 s of waiting did not clear it.  A fresh power-up gave a seed
 # in the default session and in 0x89.  So a seed must be answered at once, and a
 # general reject on requestSeed usually means "power-cycle first".
+# 06A906032 (06A906032DL 1037368009, ME7.5): the running firmware's service
+# map (0x81A858) points SecurityAccess at a stub (0x83A474) that answers only
+# 7F 27 10; outside a session the reply is 7F 27 11.  The real seed/key is in
+# the programming kernel: 10 85 first, then 27 (bench 2026-12-05).  Other
+# images (4B0906018CM) want the login before 10 85 instead, so the flow tries
+# the standard-session login and continues when it is refused.
+STUB_LOGIN_HINT = (
+    "some ME7.5 images (06A906032) have no SecurityAccess outside the programming kernel; "
+    "the login then happens after 10 85")
+
+# Ident 0x9C byte 3 (programming preconditions), bit 0x02: immobilizer not
+# authenticated (NefMoto's label).  With it set, 06A906032DL answers 10 85
+# with 7F 10 78 a few times and then 7F 10 22; with the EEPROM immobilizer
+# status at 0x012/0x022 changed 01 -> 02 the bit cleared and 10 85 opened
+# (bench 2026-12-05).  Boot mode does not check it.
+PRECONDITION_IMMO_NOT_AUTHENTICATED = 0x02
+
 SEED_LOCKOUT_HINT = (
     "an ME7 rejects every seed request with general reject (7F 27 10) after a seed "
     "was left unanswered or a key was refused, until it is power-cycled; power-cycle "
@@ -486,8 +503,9 @@ class ME7Platform:
         resp = await self._send(kwp.req_security_access_seed(self.security_level))
         hint = f" ({SEED_LOCKOUT_HINT})" if resp.nrc == NRC.GENERAL_REJECT else ""
         if not resp.ok and not self._unlocked and self._session == Session.STANDARD:
+            why = f"; or {STUB_LOGIN_HINT}" if resp.nrc in (NRC.GENERAL_REJECT, NRC.SERVICE_NOT_SUPPORTED) else ""
             raise ME7SecurityNotAvailable(
-                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}{hint}")
+                f"SecurityAccess requestSeed refused in the standard session: NRC {resp.nrc_name()}{hint}{why}")
         if not resp.ok:
             raise ME7FlashError(f"SecurityAccess requestSeed failed: NRC {resp.nrc_name()}{hint}")
         if not resp.data or resp.data[0] != self.security_level:
@@ -513,6 +531,24 @@ class ME7Platform:
             raise ME7FlashError(f"SecurityAccess: key not accepted, reply {resp.data.hex()}")
         self._unlocked = True
         self._log("Security access granted.")
+
+    async def _programming_conditions_reason(self) -> str:
+        """Explain a 10 85 refusal with NRC 0x22 from ident 0x9C."""
+        fs = self.identity.flash_status if self.identity else None
+        if fs is None:
+            try:
+                r = await self._send(kwp.req_read_ecu_identification(IdentOption.FLASH_STATUS))
+                if r.ok and len(r.data) >= 5:
+                    fs = FlashStatus.parse(r.data[1:5])
+            except (InterfaceError, ValueError):
+                fs = None
+        if fs is not None and fs.preconditions & PRECONDITION_IMMO_NOT_AUTHENTICATED:
+            return (f"programming preconditions 0x{fs.preconditions:02X}: immobilizer not authenticated. "
+                    "Flash in the car (cluster present), or on the bench with the immobilizer off in the "
+                    "EEPROM (bsl read --what eeprom, then bsl write-eeprom; keep the backup), or use boot "
+                    "mode, which does not check it. Nothing was written.")
+        pre = f" (preconditions 0x{fs.preconditions:02X})" if fs is not None else ""
+        return f"engine speed is not zero (engine must be off, ignition on){pre}. Nothing was written."
 
     async def start_development_session(self) -> None:
         """Default-session login, then StartDiagnosticSession 0x86 (ME7.1.1
@@ -547,12 +583,12 @@ class ME7Platform:
                 "besides the usual power pins, and that after an abort you retry on the same power-on. Nothing "
                 "was written; the ECU answers a new fast init after about 1.5 s."
             ) from e
-        self._session = Session.PROGRAMMING
         if not resp.ok:
             if resp.nrc == NRC.CONDITIONS_NOT_CORRECT:
                 raise ME7FlashError("StartDiagnosticSession(programming) refused with NRC 0x22: "
-                                    "engine speed is not zero (engine must be off, ignition on)")
+                                    + await self._programming_conditions_reason())
             self._assert_ok(resp, "StartDiagnosticSession(programming)")
+        self._session = Session.PROGRAMMING
 
         # ME7.1.1 (PROVISIONAL): the ECU may drop the link while it moves to its RAM kernel.
         await asyncio.sleep(0.5 if self.variant != "me711" else 1.5)

@@ -24,6 +24,8 @@ device or the Cerberus K-line head does in hardware:
     in any header form are parsed.
   * K-line echo: the cable's RX sees its own TX.  Whether this adapter
     echoes is decided on the first frame written and then trusted.
+  * A fast init that gets no reply falls back once to 5-baud at 0x01: an
+    ME7 left in its programming kernel answers only there.
   * ``receive()`` waits for a further reply without sending (after
     ``7F xx 78`` responsePending), ``reconnect()`` redoes the init on the
     address that answered (ME7.1.1 drops the link after 0x85).
@@ -67,6 +69,7 @@ SLOW_BIT_S = 0.200            # 5 baud
 P3_MIN_S = 0.0                # extra gap before a request; the bench ECU needs none
 FAST_INIT_REPLY_MS = 1000
 RECONNECT_GAP_S = 0.300
+KERNEL_WAKE_ADDRESS = 0x01     # 5-baud address an ME7 programming kernel answers
 STOP_COMMUNICATION = getattr(kwp.Service, "STOP_COMMUNICATION", 0x82)   # ISO 14230-2 §6.3
 
 KKL_USB_IDS = {(0x0403, 0x6001): "FTDI FT232R", (0x1A86, 0x7523): "CH340"}
@@ -125,6 +128,7 @@ class KKLInterface(BaseInterface):
         slow_address: int | None = None,
         tester_address: int = kwp.TESTER_ADDRESS,
         p3_s: float = P3_MIN_S,
+        kernel_fallback: bool = True,
     ):
         if init not in ("fast", "slow"):
             raise KKLError("KKL: init must be 'fast' or 'slow'")
@@ -135,6 +139,8 @@ class KKLInterface(BaseInterface):
         self.slow_address = slow_address
         self.tester_address = tester_address
         self.p3_s = p3_s
+        self.kernel_fallback = kernel_fallback
+        self.woke_kernel = False
         self.ecu_address: int = self.targets[0] if self.targets else kwp.ECU_PHYSICAL_ADDRESS
         self.key_bytes: bytes = b""
         self.one_byte_header: bool = False
@@ -159,10 +165,29 @@ class KKLInterface(BaseInterface):
             if self.init == "slow":
                 await self.five_baud_init(self.slow_address)
             else:
-                await self.fast_init(self.targets)
+                try:
+                    await self.fast_init(self.targets)
+                except KKLError as fast_err:
+                    if not self.kernel_fallback:
+                        raise
+                    await self._kernel_wake(fast_err)
         except Exception:
             await self.close()
             raise
+
+    async def _kernel_wake(self, fast_err: KKLError) -> None:
+        """An ME7 left in its programming kernel (after 10 85, until the next
+        power cycle) ignores fast init and answers only a 5-baud init at 0x01
+        (bench 4B0906018CM and 06A906032DL).  Try that once before giving up;
+        later reconnects then use the same wake."""
+        log.info("KKL: no fast-init reply; trying 5-baud at 0x%02X (ME7 programming kernel)", KERNEL_WAKE_ADDRESS)
+        await asyncio.sleep(SLOW_RETRY_GAP_S)
+        try:
+            await self.five_baud_init(KERNEL_WAKE_ADDRESS)
+        except KKLError as e:
+            raise KKLError(f"{fast_err}; 5-baud at 0x{KERNEL_WAKE_ADDRESS:02X} (programming kernel): {e}") from e
+        self.init, self.slow_address = "slow", KERNEL_WAKE_ADDRESS
+        self.woke_kernel = True
 
     async def close(self) -> None:
         ser = self._ser
