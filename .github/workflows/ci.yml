@@ -26,8 +26,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      # Qt's offscreen platform still loads libEGL / xkbcommon
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 libgl1
+      - run: pip install -e ".[dev,gui]"
       - run: pytest -v --tb=short
+        env:
+          QT_QPA_PLATFORM: offscreen
 
   build:
     needs: test
